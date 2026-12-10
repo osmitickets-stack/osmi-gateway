@@ -172,8 +172,11 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
+DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
+DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
 DELETE FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid';
+DELETE FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid';
 DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
 DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s'));
@@ -567,6 +570,75 @@ COMMIT;`, unique, providerCode))
 	}
 	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id=%s", guestOrderID)); got != "1" {
 		t.Fatal("guest confirmation created or removed a payment")
+	}
+	// A linked historical order predates private checkout proofs. Its current
+	// active owner may still read it without a new proof; an ID/email match
+	// cannot grant the same access to a guest or a different buyer.
+	historicalOrderID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_id,customer_email,customer_name,subtotal,total_amount,currency,status,payment_status) VALUES (%s,'a5-historical-%s@example.invalid','A5 Historical',10,10,'MXN','completed','paid') RETURNING id", ownerCustomer, unique))
+	historicalPublicID := query(fmt.Sprintf("SELECT public_uuid FROM billing.orders WHERE id=%s", historicalOrderID))
+	query(fmt.Sprintf("INSERT INTO billing.order_items(order_id,ticket_type_id,quantity,unit_price,total_price,base_price) VALUES (%s,%s,1,10,10,10) RETURNING id", historicalOrderID, typeID))
+	historicalIntentID := "pi_a5_historical_" + strings.ReplaceAll(unique, "-", "")
+	query(fmt.Sprintf("INSERT INTO billing.payments(order_id,provider_id,provider_transaction_id,amount,currency,status,payment_method) VALUES (%s,%s,'%s',10,'MXN','completed','card') RETURNING id", historicalOrderID, providerID, historicalIntentID))
+	historicalSnapshot := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", historicalOrderID))
+	historicalBody, _ := json.Marshal(map[string]string{"paymentIntentId": historicalIntentID})
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"owner without new proof", buyers[0].token, 200},
+		{"different buyer", buyers[1].token, 404},
+		{"guest", "", 401},
+	} {
+		t.Run("historical linked confirmation/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, response := request(http.MethodPost, "/v1/orders/"+historicalPublicID+"/confirmation", tc.token, string(historicalBody))
+			if code != tc.want || (code == 200 && (response["orderId"] != historicalPublicID || response["paymentStatus"] != "paid")) {
+				t.Fatalf("historical confirmation status=%d want=%d", code, tc.want)
+			}
+			if code != 200 && (response["customerEmail"] != nil || response["items"] != nil) {
+				t.Fatal("historical confirmation disclosed private data")
+			}
+		})
+	}
+	wrongPair, _ := json.Marshal(map[string]string{"paymentIntentId": historicalIntentID, "checkoutProof": guestProof})
+	if code, response := request(http.MethodPost, "/v1/orders/"+guestOrderPublicID+"/confirmation", "", string(wrongPair)); code == 200 || response["customerEmail"] != nil || response["items"] != nil {
+		t.Fatalf("cross-order intent disclosed purchase: status=%d", code)
+	}
+	for _, tc := range []struct {
+		name, token, proof string
+	}{
+		{"guest without proof", "", ""},
+		{"buyer B with wrong proof", buyers[1].token, base64.RawURLEncoding.EncodeToString(make([]byte, 32))},
+	} {
+		t.Run("payment intent denied before Stripe/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			body, _ := json.Marshal(map[string]string{"orderId": guestOrderPublicID, "currency": "MXN", "checkoutProof": tc.proof})
+			code, response := request(http.MethodPost, "/v1/payments/intent", tc.token, string(body))
+			if code == 200 || response["clientSecret"] != nil || response["paymentIntentId"] != nil {
+				t.Fatalf("unverified intent reached provider: status=%d", code)
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", historicalOrderID)); got != historicalSnapshot {
+		t.Fatal("historical confirmation changed order")
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id IN (%s,%s)", guestOrderID, historicalOrderID)); got != "2" {
+		t.Fatal("denied intent or confirmation changed payments")
+	}
+	// Revoking a local event assignment must take effect even when its JWT is
+	// still valid. Neither a validator nor scanner event discovery may use a
+	// stale token role to retain event access.
+	query(fmt.Sprintf("UPDATE ticketing.event_staff SET is_active=false WHERE event_id=%s AND user_id=%s", eventID, staffInternalID))
+	if code, _ := request(http.MethodPost, "/v1/tickets/validate", buyers[2].token, string(validationBody)); code != 403 {
+		t.Fatalf("revoked staff retained validation access: %d", code)
+	}
+	if code, _ := request(http.MethodPost, "/v1/tickets/check-in", buyers[2].token, string(checkInBody)); code != 403 {
+		t.Fatalf("revoked staff retained check-in access: %d", code)
+	}
+	if code, result := request(http.MethodGet, "/v1/check-in/events", buyers[2].token, ""); code != 200 || result["events"] == nil {
+		t.Fatalf("revoked staff event discovery failed: %d", code)
+	} else if events, ok := result["events"].([]any); !ok || len(events) != 0 {
+		t.Fatal("revoked staff still saw an event")
 	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
