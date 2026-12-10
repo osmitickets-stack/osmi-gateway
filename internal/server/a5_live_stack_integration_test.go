@@ -66,21 +66,35 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, serverBinary)
-	cmd.Dir = t.TempDir() // Never load a repository or production .env file.
-	cmd.Env = append(os.Environ(),
-		"DATABASE_URL="+databaseURL,
-		"GRPC_PORT="+fmt.Sprint(port),
-		"GRPC_TLS_CA_FILE="+ca.File,
-		"GRPC_TLS_CERT_FILE="+backendID.CertFile,
-		"GRPC_TLS_KEY_FILE="+backendID.KeyFile,
+	isolatedHome := t.TempDir()
+	cmd.Dir = isolatedHome // Never load a repository or production .env file.
+	// Do not inherit AWS, Stripe or other credentials from the developer's
+	// machine. The child needs only a minimal Windows runtime and synthetic data.
+	cmd.Env = []string{
+		"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"),
+		"WINDIR=" + os.Getenv("WINDIR"),
+		"PATH=" + os.Getenv("PATH"),
+		"TEMP=" + isolatedHome,
+		"TMP=" + isolatedHome,
+		"USERPROFILE=" + isolatedHome,
+		"HOME=" + isolatedHome,
+		"AWS_EC2_METADATA_DISABLED=true",
+		"AWS_REGION=us-east-1",
+		"DATABASE_URL=" + databaseURL,
+		"GRPC_PORT=" + fmt.Sprint(port),
+		"OSMI_GRPC_BIND_HOST=127.0.0.1",
+		"OSMI_HEALTH_BIND_HOST=127.0.0.1",
+		"GRPC_TLS_CA_FILE=" + ca.File,
+		"GRPC_TLS_CERT_FILE=" + backendID.CertFile,
+		"GRPC_TLS_KEY_FILE=" + backendID.KeyFile,
 		"GRPC_TLS_GATEWAY_DNS_NAME=osmi-gateway",
-		"JWT_SECRET_KEY="+secret,
+		"JWT_SECRET_KEY=" + secret,
 		"TICKET_QR_ACTIVE_KEY_ID=a5",
 		"TICKET_QR_SIGNING_KEY=a5-isolated-only-0123456789abcdef0123456789abcdef",
 		"REDIS_URL=127.0.0.1:1",
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
-	)
+	}
 	var backendLog bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &backendLog, &backendLog
 	if err := cmd.Start(); err != nil {
@@ -148,12 +162,16 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	// The fixture contains only synthetic records. Remove it from the guarded
 	// database even when a later assertion fails.
 	t.Cleanup(func() {
-		query(fmt.Sprintf("DELETE FROM ticketing.tickets WHERE code='A5-%s'", unique))
-		query(fmt.Sprintf("DELETE FROM ticketing.ticket_types WHERE name='A5-%s'", unique))
-		query(fmt.Sprintf("DELETE FROM ticketing.events WHERE slug='a5-%s'", unique))
-		query(fmt.Sprintf("DELETE FROM ticketing.organizers WHERE slug='a5-%s'", unique))
-		query(fmt.Sprintf("DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%s@example.invalid')", unique))
-		query(fmt.Sprintf("DELETE FROM auth.users WHERE email LIKE 'a5-%%-%s@example.invalid'", unique))
+		// Ticket codes can be normalized by the database. The unique synthetic
+		// ticket type is the stable fixture owner; remove its tickets first.
+		query(fmt.Sprintf(`BEGIN;
+DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name='A5-%[1]s');
+DELETE FROM ticketing.ticket_types WHERE name='A5-%[1]s';
+DELETE FROM ticketing.events WHERE slug='a5-%[1]s';
+DELETE FROM ticketing.organizers WHERE slug='a5-%[1]s';
+DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
+DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
+COMMIT;`, unique))
 	})
 	type buyer struct{ id, email, token string }
 	buyers := make([]buyer, 2)
