@@ -10,18 +10,19 @@ import (
 )
 
 type Config struct {
-	GRPCTLS        transportsecurity.Config
-	HTTPPort       string
-	GRPCServerAddr string
-	Environment    string
-	LogLevel       string
-	ReadTimeout    int
-	WriteTimeout   int
-	JWTSecret      string
-	RedisURL       string
-	RedisPassword  string
-	RedisDB        int
-	CORSOrigins    []string
+	GRPCTLS                transportsecurity.Config
+	HTTPPort               string
+	GRPCServerAddr         string
+	Environment            string
+	LogLevel               string
+	ReadTimeout            int
+	WriteTimeout           int
+	JWTSecret              string
+	RedisURL               string
+	RedisPassword          string
+	RedisDB                int
+	CORSOrigins            []string
+	TicketTransfersEnabled bool
 }
 
 func Load() *Config {
@@ -32,17 +33,18 @@ func Load() *Config {
 			KeyFile:    getEnv("GRPC_TLS_KEY_FILE", ""),
 			ServerName: getEnv("GRPC_TLS_SERVER_NAME", "osmi-server"),
 		},
-		HTTPPort:       getEnv("HTTP_PORT", "8083"),
-		GRPCServerAddr: getEnv("GRPC_SERVER_ADDR", "localhost:50051"),
-		Environment:    getEnv("ENVIRONMENT", "development"),
-		LogLevel:       getEnv("LOG_LEVEL", "info"),
-		ReadTimeout:    getEnvAsInt("READ_TIMEOUT", 15),
-		WriteTimeout:   getEnvAsInt("WRITE_TIMEOUT", 15),
-		JWTSecret:      getEnv("JWT_SECRET_KEY", ""),
-		RedisURL:       getEnv("REDIS_URL", "localhost:6379"),
-		RedisPassword:  getEnv("REDIS_PASSWORD", ""),
-		RedisDB:        getEnvAsInt("REDIS_DB", 0),
-		CORSOrigins:    getEnvAsSlice("CORS_ORIGINS", []string{"http://localhost:3000", "https://www.myosmi.com", "https://myosmi.com"}),
+		HTTPPort:               getEnv("HTTP_PORT", "8083"),
+		GRPCServerAddr:         getEnv("GRPC_SERVER_ADDR", "localhost:50051"),
+		Environment:            getEnv("ENVIRONMENT", "development"),
+		LogLevel:               getEnv("LOG_LEVEL", "info"),
+		ReadTimeout:            getEnvAsInt("READ_TIMEOUT", 15),
+		WriteTimeout:           getEnvAsInt("WRITE_TIMEOUT", 15),
+		JWTSecret:              getEnv("JWT_SECRET_KEY", ""),
+		RedisURL:               getEnv("REDIS_URL", "localhost:6379"),
+		RedisPassword:          getEnv("REDIS_PASSWORD", ""),
+		RedisDB:                getEnvAsInt("REDIS_DB", 0),
+		CORSOrigins:            getEnvAsSlice("CORS_ORIGINS", []string{"http://localhost:3000", "https://www.myosmi.com", "https://myosmi.com"}),
+		TicketTransfersEnabled: getEnv("ENABLE_TICKET_TRANSFERS", "false") == "true",
 	}
 }
 

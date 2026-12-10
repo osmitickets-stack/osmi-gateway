@@ -27,6 +27,24 @@ type Server struct {
 	redisClient *cache.RedisClient
 }
 
+// Public routes are limited to flows that do not reveal customer records.
+// Customer profiles are created atomically by registration, not by an
+// unauthenticated /v1/customers request.
+var publicRoutes = []middleware.PublicRoute{
+	{Method: http.MethodPost, Path: "/v1/auth/login", DedicatedAuth: true},
+	{Method: http.MethodPost, Path: "/v1/auth/refresh", DedicatedAuth: true},
+	{Method: http.MethodGet, Path: "/v1/events"},
+	{Method: http.MethodGet, Path: "/v1/events/{public_id}"},
+	{Method: http.MethodGet, Path: "/v1/events/{public_id}/categories"},
+	{Method: http.MethodGet, Path: "/v1/ticket-types"},
+	{Method: http.MethodGet, Path: "/v1/ticket-types/{id}"},
+	{Method: http.MethodPost, Path: "/v1/orders"},
+	{Method: http.MethodPost, Path: "/v1/orders/{order_id}/confirmation"},
+	{Method: http.MethodPost, Path: "/v1/payments/intent"},
+	{Method: http.MethodPost, Path: "/v1/webhooks/stripe", DedicatedAuth: true},
+	{Method: http.MethodPost, Path: "/v1/users"},
+}
+
 func NewServer(cfg *config.Config) (*Server, error) {
 	if cfg.JWTSecret == "" {
 		return nil, fmt.Errorf("JWT_SECRET_KEY is required")
@@ -79,22 +97,9 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	handler = middleware.RequestID(handler)
 	handler = middleware.Logging(handler)
 	handler = middleware.RateLimit(handler)
-	handler = middleware.AuthExcludingPaths(handler, []string{
-		"/v1/auth/login",
-		"/health",
-		"/v1/auth/refresh",
-		"/v1/events",
-		"/v1/events/",
-		"/v1/ticket-types",    // ← tipos de boleto públicos
-		"/v1/ticket-types/",   // ← Por si acaso
-		"/v1/customers",       // ← Permitir crear customer sin auth
-		"/v1/tickets/reserve", // ← Reserva pública
-		"/v1/orders",          // ← Órdenes públicas (invitado)
-		"/v1/payments",        // ← Pagos públicos (invitado)
-		"/v1/payments/intent",
-		"/v1/webhooks/stripe", // ← Webhook de Stripe
-		"/v1/users",           // ← Permitir registro de usuarios sin auth
-	}, cfg.JWTSecret, redisClient)
+	handler = middleware.TicketTransferGate(handler, cfg.TicketTransfersEnabled)
+	handler = middleware.AuthWithPublicRoutes(handler, publicRoutes, cfg.JWTSecret, redisClient)
+	handler = middleware.PrivateNoStore(handler)
 	handler = middleware.CORS(handler)
 
 	mainMux := http.NewServeMux()

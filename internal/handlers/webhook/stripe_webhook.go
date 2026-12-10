@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -19,9 +20,18 @@ func StripeWebhookHandler(conn *grpc.ClientConn) http.HandlerFunc {
 			return
 		}
 
+		// Reject oversized requests before forwarding to gRPC. Stripe's signed
+		// webhook envelope is small; an unbounded ReadAll lets a public caller
+		// consume arbitrary Gateway memory.
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 		payload, err := io.ReadAll(r.Body)
 		if err != nil {
-			log.Printf("❌ Error reading webhook body: %v", err)
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			log.Printf("❌ Error reading webhook body")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

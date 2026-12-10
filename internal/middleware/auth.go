@@ -97,19 +97,42 @@ func authWithRevocationCheck(next http.Handler, jwtSecret string, check func(con
 	})
 }
 
-// AuthExcludingPaths aplica autenticación excepto en rutas específicas
-func AuthExcludingPaths(next http.Handler, excludePaths []string, jwtSecret string, redisClient *cache.RedisClient) http.Handler {
+// PublicRoute describes one HTTP operation that may be called without an
+// account. Path parameters match exactly one nonempty segment.
+type PublicRoute struct {
+	Method        string
+	Path          string
+	DedicatedAuth bool
+}
+
+func publicPathMatches(pattern, actual string) bool {
+	parts := strings.Split(strings.Trim(pattern, "/"), "/")
+	actualParts := strings.Split(strings.Trim(actual, "/"), "/")
+	if len(parts) != len(actualParts) {
+		return false
+	}
+	for i, part := range parts {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+			if actualParts[i] == "" {
+				return false
+			}
+			continue
+		}
+		if part != actualParts[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// AuthWithPublicRoutes grants anonymous access only to listed methods and
+// paths. A supplied access token on a public resource is still validated.
+func AuthWithPublicRoutes(next http.Handler, routes []PublicRoute, jwtSecret string, redisClient *cache.RedisClient) http.Handler {
 	authenticated := Auth(next, jwtSecret, redisClient)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, path := range excludePaths {
-			if r.URL.Path == strings.TrimSuffix(path, "/") || strings.HasPrefix(r.URL.Path, strings.TrimSuffix(path, "/")+"/") {
-				if path == "/v1/users" && (r.URL.Path != path || r.Method != http.MethodPost) {
-					authenticated.ServeHTTP(w, r)
-					return
-				}
-				// Resource routes may be public and still carry a legitimate user.
-				dedicatedAuth := r.URL.Path == "/v1/auth/login" || r.URL.Path == "/v1/auth/refresh" || r.URL.Path == "/health" || r.URL.Path == "/v1/webhooks/stripe"
-				if len(r.Header.Values("Authorization")) > 0 && !dedicatedAuth {
+		for _, route := range routes {
+			if r.Method == route.Method && publicPathMatches(route.Path, r.URL.Path) {
+				if len(r.Header.Values("Authorization")) > 0 && !route.DedicatedAuth {
 					authenticated.ServeHTTP(w, r)
 				} else {
 					next.ServeHTTP(w, r)

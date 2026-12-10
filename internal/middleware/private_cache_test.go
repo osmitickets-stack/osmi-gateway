@@ -1,0 +1,33 @@
+package middleware
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestPrivateNoStoreDoesNotCacheQRAndKeepsCatalogPolicy(t *testing.T) {
+	handler := PrivateNoStore(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	for _, tc := range []struct {
+		path    string
+		private bool
+	}{
+		{"/v1/auth/login", true},
+		{"/v1/auth/refresh", true},
+		{"/v1/tickets/owner-ticket", true},
+		{"/v1/orders/order-id/confirmation", true},
+		{"/v1/users/user-id", true},
+		{"/v1/events/public-event", false},
+		{"/v1/tickets-extra", false},
+	} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		got := recorder.Header().Get("Cache-Control")
+		if tc.private && got != "private, no-store" {
+			t.Fatalf("%s: private cache policy=%q", tc.path, got)
+		}
+		if !tc.private && got != "" {
+			t.Fatalf("%s: public cache policy=%q", tc.path, got)
+		}
+	}
+}
