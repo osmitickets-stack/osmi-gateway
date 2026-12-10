@@ -323,6 +323,56 @@ COMMIT;`, unique))
 			}
 		})
 	}
+	beforeTicket := query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID))
+	beforeEvent := query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
+	beforeStock := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID))
+	// Every request below must fail before any state transition. These are
+	// synthetic local records; no payment or real credential is involved.
+	for _, tc := range []struct {
+		name, method, path, token, body string
+		want                            int
+	}{
+		{"guest ticket edit", "PATCH", "/v1/tickets/" + ticketID, "", `{"attendeeName":"tamper"}`, 401},
+		{"buyer ticket edit", "PATCH", "/v1/tickets/" + ticketID, buyers[0].token, `{"attendeeName":"tamper"}`, 403},
+		{"staff ticket edit", "PATCH", "/v1/tickets/" + ticketID, buyers[2].token, `{"attendeeName":"tamper"}`, 403},
+		{"organizer ticket edit", "PATCH", "/v1/tickets/" + ticketID, buyers[3].token, `{"attendeeName":"tamper"}`, 403},
+		{"admin financial status via generic edit", "PATCH", "/v1/tickets/" + ticketID, buyers[4].token, `{"status":"refunded"}`, 403},
+		{"guest customer edit", "PATCH", "/v1/customers/" + ownerCustomerPublicID, "", `{"name":"tamper"}`, 401},
+		{"buyer customer edit", "PATCH", "/v1/customers/" + ownerCustomerPublicID, buyers[0].token, `{"name":"tamper"}`, 403},
+		{"staff customer edit", "PATCH", "/v1/customers/" + ownerCustomerPublicID, buyers[2].token, `{"name":"tamper"}`, 403},
+		{"organizer customer edit", "PATCH", "/v1/customers/" + ownerCustomerPublicID, buyers[3].token, `{"name":"tamper"}`, 403},
+		{"guest other event edit", "PATCH", "/v1/events/" + otherEventID, "", `{"name":"tamper"}`, 401},
+		{"buyer other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[0].token, `{"name":"tamper"}`, 403},
+		{"staff other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[2].token, `{"name":"tamper"}`, 403},
+		{"organizer other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[3].token, `{"name":"tamper"}`, 403},
+		{"guest standalone reserve", "POST", "/v1/tickets/reserve", "", `{}`, 401},
+		{"buyer standalone reserve", "POST", "/v1/tickets/reserve", buyers[0].token, `{}`, 501},
+		{"admin standalone reserve", "POST", "/v1/tickets/reserve", buyers[4].token, `{}`, 501},
+		{"guest transfer gate", "POST", "/v1/tickets/" + ticketID + "/transfer", "", `{}`, 401},
+		{"owner transfer gate", "POST", "/v1/tickets/" + ticketID + "/transfer", buyers[0].token, `{}`, 503},
+		{"admin transfer gate", "POST", "/v1/tickets/" + ticketID + "/transfer", buyers[4].token, `{}`, 503},
+		{"guest expiry", "POST", "/v1/tickets/expire-reservations", "", `{}`, 401},
+		{"buyer expiry unavailable", "POST", "/v1/tickets/expire-reservations", buyers[0].token, `{}`, 501},
+		{"staff expiry unavailable", "POST", "/v1/tickets/expire-reservations", buyers[2].token, `{}`, 501},
+		{"organizer expiry unavailable", "POST", "/v1/tickets/expire-reservations", buyers[3].token, `{}`, 501},
+	} {
+		t.Run("rejected write/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, _ := request(tc.method, tc.path, tc.token, tc.body)
+			if code != tc.want {
+				t.Fatalf("%s %s: status=%d want=%d", tc.method, tc.path, code, tc.want)
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)); got != beforeTicket {
+		t.Fatal("rejected writes changed ticket state")
+	}
+	if got := query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID)); got != beforeEvent {
+		t.Fatal("rejected writes changed event state")
+	}
+	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
+		t.Fatal("rejected writes changed inventory")
+	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
 	}
