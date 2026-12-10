@@ -165,16 +165,20 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Ticket codes can be normalized by the database. The unique synthetic
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
+DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
 DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name='A5-%[1]s');
 DELETE FROM ticketing.ticket_types WHERE name='A5-%[1]s';
-DELETE FROM ticketing.events WHERE slug='a5-%[1]s';
-DELETE FROM ticketing.organizers WHERE slug='a5-%[1]s';
+DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
+DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
 COMMIT;`, unique))
 	})
 	type buyer struct{ id, email, token string }
-	buyers := make([]buyer, 2)
+	// Two buyers, event-A staff, event-A organizer and an administrator all
+	// enter through the same public registration flow. Their privileged DB
+	// assignments below exist only inside this guarded synthetic database.
+	buyers := make([]buyer, 5)
 	for i := range buyers {
 		buyers[i].email = fmt.Sprintf("a5-%d-%s@example.invalid", i, unique)
 		payload, _ := json.Marshal(map[string]string{"name": "Synthetic Buyer", "email": buyers[i].email, "password": password, "role": "admin"})
@@ -195,10 +199,18 @@ COMMIT;`, unique))
 			t.Fatalf("registration was not committed as one customer profile: %q", got)
 		}
 	}
-	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid') RETURNING id", unique))
+	staffInternalID := query(fmt.Sprintf("UPDATE auth.users SET is_staff=true WHERE email='%s' RETURNING id", buyers[2].email))
+	organizerInternalID := query(fmt.Sprintf("SELECT id FROM auth.users WHERE email='%s'", buyers[3].email))
+	query(fmt.Sprintf("UPDATE auth.users SET is_staff=true,is_superuser=true WHERE email='%s' RETURNING id", buyers[4].email))
+	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email,user_id,approval_status) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid',%s,'approved') RETURNING id", unique, organizerInternalID))
 	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()+INTERVAL '1 day',NOW()+INTERVAL '1 day 2 hours','published','public') RETURNING id", organizerID, unique))
+	eventPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE id=%s", eventID))
+	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", eventID, staffInternalID))
+	otherOrganizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES ('A5 Other','a5-b-%s','a5-b@example.invalid') RETURNING id", unique))
+	otherEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-b-%s','A5 Other',NOW()+INTERVAL '1 day',NOW()+INTERVAL '1 day 2 hours','published','public') RETURNING public_uuid", otherOrganizerID, unique))
 	typeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-%s',10,'MXN',1,0,1) RETURNING id", eventID, unique))
 	ownerCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[0].email))
+	ownerCustomerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", ownerCustomer))
 	ticketID := uuid.NewString()
 	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-%s','synthetic-hash','synthetic-current-qr','sold',10,'MXN',NOW(),NOW(),NOW())", ticketID, typeID, eventID, ownerCustomer, unique))
 	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[0].token, ""); code != 200 || detail["qrCredential"] != "synthetic-current-qr" {
@@ -212,6 +224,104 @@ COMMIT;`, unique))
 	}
 	if got := query(fmt.Sprintf("SELECT status, checked_in_at IS NULL, qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)); got != "sold|t|synthetic-current-qr" {
 		t.Fatalf("ticket read changed check-in state: %q", got)
+	}
+	for _, tc := range []struct {
+		name, token  string
+		wantA, wantB bool
+	}{
+		{"buyer", buyers[0].token, false, false},
+		{"staff A", buyers[2].token, true, false},
+		{"organizer A", buyers[3].token, true, false},
+		{"administrator", buyers[4].token, true, true},
+	} {
+		t.Run("check-in events/"+tc.name, func(t *testing.T) {
+			code, result := request(http.MethodGet, "/v1/check-in/events", tc.token, "")
+			if code != 200 {
+				t.Fatalf("status=%d, want 200", code)
+			}
+			events, _ := result["events"].([]any)
+			gotA, gotB := false, false
+			for _, raw := range events {
+				event, _ := raw.(map[string]any)
+				gotA = gotA || event["publicId"] == eventPublicID
+				gotB = gotB || event["publicId"] == otherEventID
+			}
+			if gotA != tc.wantA || gotB != tc.wantB || (!tc.wantA && !tc.wantB && len(events) != 0) {
+				t.Fatalf("event scope mismatch: count=%d A=%t B=%t", len(events), gotA, gotB)
+			}
+		})
+	}
+	if code, _ := request(http.MethodGet, "/v1/check-in/events", "", ""); code != 401 {
+		t.Fatalf("anonymous scanner discovery: %d", code)
+	}
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[2].token, ""); code != 404 || detail["qrCredential"] != nil {
+		t.Fatalf("event staff accessed buyer QR: %d", code)
+	}
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[3].token, ""); code != 404 || detail["qrCredential"] != nil {
+		t.Fatalf("organizer accessed buyer QR: %d", code)
+	}
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[4].token, ""); code != 200 || (detail["qrCredential"] != nil && detail["qrCredential"] != "") {
+		t.Fatalf("administrator QR must stay private to buyer: %d", code)
+	}
+	// Exact HTTP method/path/actor expectations for equivalent private reads.
+	// The legacy user/customer ticket paths are deliberately unavailable even
+	// when authenticated: the canonical collection derives ownership from DB.
+	for _, tc := range []struct {
+		name, method, path, token string
+		want                      int
+	}{
+		{"guest own list", "GET", "/v1/tickets", "", 401},
+		{"buyer own list", "GET", "/v1/tickets", buyers[0].token, 200},
+		{"buyer B own list", "GET", "/v1/tickets", buyers[1].token, 200},
+		{"staff own list", "GET", "/v1/tickets", buyers[2].token, 200},
+		{"organizer own list", "GET", "/v1/tickets", buyers[3].token, 200},
+		{"admin own list", "GET", "/v1/tickets", buyers[4].token, 200},
+		{"guest legacy user tickets", "GET", "/v1/users/" + buyers[0].id + "/tickets", "", 401},
+		{"buyer legacy user tickets", "GET", "/v1/users/" + buyers[0].id + "/tickets", buyers[0].token, 501},
+		{"admin legacy user tickets", "GET", "/v1/users/" + buyers[0].id + "/tickets", buyers[4].token, 501},
+		{"guest legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", "", 401},
+		{"buyer legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", buyers[0].token, 501},
+		{"admin legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", buyers[4].token, 501},
+		{"guest customer", "GET", "/v1/customers/" + ownerCustomerPublicID, "", 401},
+		{"buyer own customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[0].token, 200},
+		{"buyer B customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[1].token, 404},
+		{"staff customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[2].token, 404},
+		{"organizer customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[3].token, 404},
+		{"admin customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[4].token, 200},
+		{"guest customer list", "GET", "/v1/customers", "", 401},
+		{"buyer customer list", "GET", "/v1/customers", buyers[0].token, 403},
+		{"staff customer list", "GET", "/v1/customers", buyers[2].token, 403},
+		{"organizer customer list", "GET", "/v1/customers", buyers[3].token, 403},
+		{"admin customer list", "GET", "/v1/customers", buyers[4].token, 200},
+		{"staff other user", "GET", "/v1/users/" + buyers[0].id, buyers[2].token, 404},
+		{"organizer other user", "GET", "/v1/users/" + buyers[0].id, buyers[3].token, 404},
+		{"admin other user", "GET", "/v1/users/" + buyers[0].id, buyers[4].token, 200},
+	} {
+		t.Run("route role/"+tc.name, func(t *testing.T) {
+			// Keep the production rate limiter enabled. This sequential audit
+			// exercises more than its 20-request burst from one loopback IP.
+			time.Sleep(125 * time.Millisecond)
+			code, body := request(tc.method, tc.path, tc.token, "")
+			if code != tc.want {
+				t.Fatalf("%s %s: status=%d want=%d", tc.method, tc.path, code, tc.want)
+			}
+			if tc.path == "/v1/tickets" && code == 200 {
+				tickets, _ := body["tickets"].([]any)
+				wantCount := 0
+				if tc.token == buyers[0].token {
+					wantCount = 1
+				}
+				if len(tickets) != wantCount {
+					t.Fatalf("private ticket list count=%d want=%d", len(tickets), wantCount)
+				}
+				for _, raw := range tickets {
+					ticket, _ := raw.(map[string]any)
+					if ticket["qrCredential"] != nil && ticket["qrCredential"] != "" {
+						t.Fatal("collection exposed a private QR credential")
+					}
+				}
+			}
+		})
 	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
