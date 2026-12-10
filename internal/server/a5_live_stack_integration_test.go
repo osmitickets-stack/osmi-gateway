@@ -3,7 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -158,6 +163,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		return resp.StatusCode, parsed
 	}
 	unique := uuid.NewString()
+	providerCode := "a5" + strings.ReplaceAll(unique, "-", "")[:12]
 	password := "a5-isolated-test-password"
 	// The fixture contains only synthetic records. Remove it from the guarded
 	// database even when a later assertion fails.
@@ -165,20 +171,24 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Ticket codes can be normalized by the database. The unique synthetic
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
+DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
+DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
+DELETE FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid';
+DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
-DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name='A5-%[1]s');
-DELETE FROM ticketing.ticket_types WHERE name='A5-%[1]s';
+DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s'));
+DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s');
 DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
-COMMIT;`, unique))
+COMMIT;`, unique, providerCode))
 	})
 	type buyer struct{ id, email, token string }
-	// Two buyers, event-A staff, event-A organizer and an administrator all
+	// Two buyers, event-A/B staff, event-A organizer and an administrator all
 	// enter through the same public registration flow. Their privileged DB
 	// assignments below exist only inside this guarded synthetic database.
-	buyers := make([]buyer, 5)
+	buyers := make([]buyer, 6)
 	for i := range buyers {
 		buyers[i].email = fmt.Sprintf("a5-%d-%s@example.invalid", i, unique)
 		payload, _ := json.Marshal(map[string]string{"name": "Synthetic Buyer", "email": buyers[i].email, "password": password, "role": "admin"})
@@ -200,20 +210,24 @@ COMMIT;`, unique))
 		}
 	}
 	staffInternalID := query(fmt.Sprintf("UPDATE auth.users SET is_staff=true WHERE email='%s' RETURNING id", buyers[2].email))
+	otherStaffInternalID := query(fmt.Sprintf("UPDATE auth.users SET is_staff=true WHERE email='%s' RETURNING id", buyers[5].email))
 	organizerInternalID := query(fmt.Sprintf("SELECT id FROM auth.users WHERE email='%s'", buyers[3].email))
 	query(fmt.Sprintf("UPDATE auth.users SET is_staff=true,is_superuser=true WHERE email='%s' RETURNING id", buyers[4].email))
-	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email,user_id,approval_status) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid',%s,'approved') RETURNING id", unique, organizerInternalID))
-	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()+INTERVAL '1 day',NOW()+INTERVAL '1 day 2 hours','published','public') RETURNING id", organizerID, unique))
+	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email,user_id,approval_status,is_verified,verification_status) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid',%s,'approved',true,'verified') RETURNING id", unique, organizerInternalID))
+	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING id", organizerID, unique))
 	eventPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE id=%s", eventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", eventID, staffInternalID))
 	otherOrganizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES ('A5 Other','a5-b-%s','a5-b@example.invalid') RETURNING id", unique))
-	otherEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-b-%s','A5 Other',NOW()+INTERVAL '1 day',NOW()+INTERVAL '1 day 2 hours','published','public') RETURNING public_uuid", otherOrganizerID, unique))
+	otherEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-b-%s','A5 Other',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING public_uuid", otherOrganizerID, unique))
+	otherEventInternalID := query(fmt.Sprintf("SELECT id FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
+	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", otherEventInternalID, otherStaffInternalID))
 	typeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-%s',10,'MXN',1,0,1) RETURNING id", eventID, unique))
 	ownerCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[0].email))
 	ownerCustomerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", ownerCustomer))
 	ticketID := uuid.NewString()
-	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-%s','synthetic-hash','synthetic-current-qr','sold',10,'MXN',NOW(),NOW(),NOW())", ticketID, typeID, eventID, ownerCustomer, unique))
-	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[0].token, ""); code != 200 || detail["qrCredential"] != "synthetic-current-qr" {
+	oldQR := a5SyntheticCredential(ticketID, false)
+	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", ticketID, typeID, eventID, ownerCustomer, unique, oldQR))
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[0].token, ""); code != 200 || detail["qrCredential"] != oldQR {
 		t.Fatalf("owner could not read current QR: status=%d", code)
 	}
 	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[1].token, ""); code != 404 || detail["qrCredential"] != nil {
@@ -222,7 +236,7 @@ COMMIT;`, unique))
 	if code, _ := request(http.MethodGet, "/v1/tickets/"+ticketID, "", ""); code != 401 {
 		t.Fatalf("anonymous ticket read: %d", code)
 	}
-	if got := query(fmt.Sprintf("SELECT status, checked_in_at IS NULL, qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)); got != "sold|t|synthetic-current-qr" {
+	if got := query(fmt.Sprintf("SELECT status, checked_in_at IS NULL, qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)); got != "sold|t|"+oldQR {
 		t.Fatalf("ticket read changed check-in state: %q", got)
 	}
 	for _, tc := range []struct {
@@ -231,6 +245,7 @@ COMMIT;`, unique))
 	}{
 		{"buyer", buyers[0].token, false, false},
 		{"staff A", buyers[2].token, true, false},
+		{"staff B", buyers[5].token, false, true},
 		{"organizer A", buyers[3].token, true, false},
 		{"administrator", buyers[4].token, true, true},
 	} {
@@ -373,6 +388,186 @@ COMMIT;`, unique))
 	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
 		t.Fatal("rejected writes changed inventory")
 	}
+	validationBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID})
+	checkInBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID, "method": "qr_code", "location": "main_gate"})
+	rowSnapshot := func() string {
+		t.Helper()
+		return query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", ticketID))
+	}
+	preValidation := rowSnapshot()
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"guest", "", 401},
+		{"buyer", buyers[0].token, 403},
+		{"other event staff", buyers[5].token, 403},
+		{"event staff", buyers[2].token, 200},
+		{"approved organizer", buyers[3].token, 200},
+		{"administrator", buyers[4].token, 200},
+	} {
+		t.Run("HTTP validate/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, result := request(http.MethodPost, "/v1/tickets/validate", tc.token, string(validationBody))
+			if code != tc.want {
+				t.Fatalf("status=%d want=%d", code, tc.want)
+			}
+			if code == 200 && (result["authentic"] != true || result["canCheckIn"] != true || result["result"] != "VALID") {
+				t.Fatal("authorized validation did not recognize the synthetic ticket")
+			}
+		})
+	}
+	if rowSnapshot() != preValidation {
+		t.Fatal("HTTP Validate changed ticket state")
+	}
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"guest", "", 401},
+		{"buyer", buyers[0].token, 403},
+		{"other event staff", buyers[5].token, 403},
+	} {
+		t.Run("HTTP check-in denied/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, _ := request(http.MethodPost, "/v1/tickets/check-in", tc.token, string(checkInBody))
+			if code != tc.want {
+				t.Fatalf("status=%d want=%d", code, tc.want)
+			}
+		})
+	}
+	if rowSnapshot() != preValidation {
+		t.Fatal("denied HTTP Check-in changed ticket state")
+	}
+	time.Sleep(125 * time.Millisecond)
+	if code, result := request(http.MethodPost, "/v1/tickets/check-in", buyers[2].token, string(checkInBody)); code != 200 || result["accepted"] != true || result["result"] != "CHECKED_IN" {
+		t.Fatalf("first authorized check-in: status=%d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT status,validation_count,checked_in_at IS NOT NULL,checked_in_by=%s,checkin_method,checkin_location FROM ticketing.tickets WHERE public_uuid='%s'", staffInternalID, ticketID)); got != "checked_in|1|t|t|qr_code|main_gate" {
+		t.Fatalf("check-in audit fields mismatch: %q", got)
+	}
+	postCheckIn := rowSnapshot()
+	time.Sleep(125 * time.Millisecond)
+	if code, result := request(http.MethodPost, "/v1/tickets/check-in", buyers[2].token, string(checkInBody)); code != 200 || result["accepted"] != false || result["result"] != "ALREADY_CHECKED_IN" {
+		t.Fatalf("repeated check-in: status=%d", code)
+	}
+	time.Sleep(125 * time.Millisecond)
+	if code, result := request(http.MethodPost, "/v1/tickets/validate", buyers[2].token, string(validationBody)); code != 200 || result["canCheckIn"] != false || result["result"] != "ALREADY_CHECKED_IN" {
+		t.Fatalf("validation after check-in: status=%d", code)
+	}
+	if rowSnapshot() != postCheckIn {
+		t.Fatal("repeat Check-in or Validate changed persisted ticket/audit fields")
+	}
+	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
+		t.Fatal("HTTP Validate/Check-in changed inventory")
+	}
+	// Approved organizer A can manage only A; the administrator can manage B.
+	// Prior denials already established that buyer/staff/organizer A cannot
+	// mutate B. Check exact persisted fields, not merely HTTP success.
+	time.Sleep(125 * time.Millisecond)
+	if code, _ := request(http.MethodPatch, "/v1/events/"+eventPublicID, buyers[3].token, `{"name":"A5 Organizer Managed"}`); code != 200 {
+		t.Fatalf("approved organizer could not update own event: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT name,status,visibility FROM ticketing.events WHERE public_uuid='%s'", eventPublicID)); got != "A5 Organizer Managed|published|public" {
+		t.Fatalf("organizer update changed unexpected fields: %q", got)
+	}
+	time.Sleep(125 * time.Millisecond)
+	if code, _ := request(http.MethodPatch, "/v1/events/"+otherEventID, buyers[4].token, `{"name":"A5 Admin Managed"}`); code != 200 {
+		t.Fatalf("administrator could not update other event: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT name,status,visibility FROM ticketing.events WHERE public_uuid='%s'", otherEventID)); got != "A5 Admin Managed|published|public" {
+		t.Fatalf("administrator update changed unexpected fields: %q", got)
+	}
+	if got := query(fmt.Sprintf("SELECT status,validation_count,checked_in_by=%s FROM ticketing.tickets WHERE public_uuid='%s'", staffInternalID, ticketID)); got != "checked_in|1|t" {
+		t.Fatal("event management changed ticket check-in")
+	}
+	// The transfer service's atomic rotation is covered by its existing DB
+	// integration test. Here we seed only its resulting synthetic DB state to
+	// verify that the public HTTP validator and buyer view reject the old QR.
+	transferTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-transfer-%s',10,'MXN',1,0,1) RETURNING id", eventID, unique))
+	transferTicketID := uuid.NewString()
+	priorQR := a5SyntheticCredential(transferTicketID, false)
+	currentQR := a5SyntheticCredential(transferTicketID, true)
+	recipientCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[1].email))
+	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-transfer-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", transferTicketID, transferTypeID, eventID, ownerCustomer, unique, priorQR))
+	query(fmt.Sprintf("UPDATE ticketing.tickets SET customer_id=%s,qr_code_data='%s',transferred_from=%s,transferred_at=NOW() WHERE public_uuid='%s' RETURNING id", recipientCustomer, currentQR, ownerCustomer, transferTicketID))
+	transferSnapshot := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID))
+	for _, tc := range []struct {
+		name, method, path, token, credential string
+		want                                  int
+	}{
+		{"old QR validate", "POST", "/v1/tickets/validate", buyers[2].token, priorQR, 403},
+		{"old QR check-in", "POST", "/v1/tickets/check-in", buyers[2].token, priorQR, 403},
+		{"new QR validate", "POST", "/v1/tickets/validate", buyers[2].token, currentQR, 200},
+	} {
+		t.Run("rotated QR/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			body, _ := json.Marshal(map[string]string{"credential": tc.credential, "eventId": eventPublicID})
+			code, result := request(tc.method, tc.path, tc.token, string(body))
+			if code != tc.want || (code == 200 && result["canCheckIn"] != true) {
+				t.Fatalf("rotated credential status=%d want=%d", code, tc.want)
+			}
+		})
+	}
+	if code, _ := request(http.MethodGet, "/v1/tickets/"+transferTicketID, buyers[0].token, ""); code != 404 {
+		t.Fatalf("former owner retained transferred ticket: %d", code)
+	}
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+transferTicketID, buyers[1].token, ""); code != 200 || detail["qrCredential"] != currentQR {
+		t.Fatalf("recipient could not read current QR: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID)); got != transferSnapshot {
+		t.Fatal("rotated QR reads or rejected old QR changed transferred ticket")
+	}
+	// A synthetic guest order has no linked account. A private 256-bit proof,
+	// rather than the order or payment ID, permits its read-only confirmation.
+	proofBytes := make([]byte, 32)
+	if _, err := rand.Read(proofBytes); err != nil {
+		t.Fatal("could not create synthetic guest proof")
+	}
+	guestProof := base64.RawURLEncoding.EncodeToString(proofBytes)
+	proofHash := sha256.Sum256([]byte(guestProof))
+	metadata, _ := json.Marshal(map[string]string{
+		"checkout_proof_sha256":     hex.EncodeToString(proofHash[:]),
+		"checkout_proof_expires_at": time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+	})
+	guestOrderID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_email,customer_name,subtotal,total_amount,currency,status,payment_status,metadata) VALUES ('a5-guest-%s@example.invalid','A5 Guest',10,10,'MXN','pending','paid','%s'::jsonb) RETURNING id", unique, metadata))
+	guestOrderPublicID := query(fmt.Sprintf("SELECT public_uuid FROM billing.orders WHERE id=%s", guestOrderID))
+	query(fmt.Sprintf("INSERT INTO billing.order_items(order_id,ticket_type_id,quantity,unit_price,total_price,base_price) VALUES (%s,%s,1,10,10,10) RETURNING id", guestOrderID, typeID))
+	providerID := query(fmt.Sprintf("INSERT INTO billing.payment_providers(code,name) VALUES ('%s','A5 Isolated Provider') RETURNING id", providerCode))
+	intentID := "pi_a5_" + strings.ReplaceAll(unique, "-", "")
+	query(fmt.Sprintf("INSERT INTO billing.payments(order_id,provider_id,provider_transaction_id,amount,currency,status,payment_method) VALUES (%s,%s,'%s',10,'MXN','completed','card') RETURNING id", guestOrderID, providerID, intentID))
+	guestSnapshot := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", guestOrderID))
+	confirmedBody, _ := json.Marshal(map[string]string{"paymentIntentId": intentID, "checkoutProof": guestProof})
+	missingBody, _ := json.Marshal(map[string]string{"paymentIntentId": intentID})
+	wrongBody, _ := json.Marshal(map[string]string{"paymentIntentId": intentID, "checkoutProof": base64.RawURLEncoding.EncodeToString(make([]byte, 32))})
+	for _, tc := range []struct {
+		name, body string
+		want       int
+	}{
+		{"missing proof", string(missingBody), 404},
+		{"wrong proof", string(wrongBody), 404},
+		{"valid guest proof", string(confirmedBody), 200},
+	} {
+		t.Run("guest confirmation/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, response := request(http.MethodPost, "/v1/orders/"+guestOrderPublicID+"/confirmation", "", tc.body)
+			if code != tc.want {
+				t.Fatalf("guest confirmation status=%d want=%d", code, tc.want)
+			}
+			if code == 200 && (response["orderId"] != guestOrderPublicID || response["paymentStatus"] != "paid") {
+				t.Fatal("verified guest did not receive the intended order")
+			}
+			if code != 200 && (response["customerEmail"] != nil || response["items"] != nil || response["paymentStatus"] != nil) {
+				t.Fatal("denied guest confirmation disclosed purchase details")
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", guestOrderID)); got != guestSnapshot {
+		t.Fatal("guest confirmation modified the order")
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id=%s", guestOrderID)); got != "1" {
+		t.Fatal("guest confirmation created or removed a payment")
+	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
 	}
@@ -398,4 +593,18 @@ COMMIT;`, unique))
 		t.Fatal("inactive buyer retained profile access")
 	}
 	t.Log("A5 live-stack registration, ticket QR, read-only access, A/B, forged claims and inactive user: PASS")
+}
+
+// Fixture-only issuer: the key exists solely in this isolated child process.
+// It supplies a syntactically valid credential to exercise the real Server
+// verifier over HTTP/mTLS without using a purchase, Stripe or a production QR.
+func a5SyntheticCredential(ticketID string, rotated bool) string {
+	payload := "OSMI1.a5." + ticketID
+	if rotated {
+		nonce := uuid.New()
+		payload = "OSMI2.a5." + ticketID + "." + base64.RawURLEncoding.EncodeToString(nonce[:])
+	}
+	mac := hmac.New(sha256.New, []byte("a5-isolated-only-0123456789abcdef0123456789abcdef"))
+	_, _ = mac.Write([]byte(payload))
+	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
