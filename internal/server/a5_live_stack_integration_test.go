@@ -17,7 +17,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +59,34 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|18|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
+	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
+		t.Fatal("this test requires a Server binary compiled with -tags=a5_isolated_stripe")
+	}
+	var fakeIntentCreates atomic.Int32
+	fakeStripe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
+			if !strings.HasPrefix(r.Header.Get("Idempotency-Key"), "osmi-pi-") {
+				http.Error(w, "missing idempotency key", http.StatusBadRequest)
+				return
+			}
+			fakeIntentCreates.Add(1)
+			_, _ = io.WriteString(w, `{"id":"pi_a5_isolated","client_secret":"pi_a5_isolated_secret_test","amount":1000,"currency":"mxn","status":"requires_payment_method"}`)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_a5_isolated" {
+			_, _ = io.WriteString(w, `{"id":"pi_a5_isolated","client_secret":"pi_a5_isolated_secret_test","amount":1000,"currency":"mxn","status":"requires_payment_method"}`)
+			return
+		}
+		http.Error(w, "unexpected fake Stripe operation", http.StatusBadRequest)
+	}))
+	fakeListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeStripe.Listener = fakeListener
+	fakeStripe.Start()
+	t.Cleanup(fakeStripe.Close)
 
 	ca := grpcpki.New(t)
 	backendID := ca.Issue(t, "osmi-server", x509.ExtKeyUsageServerAuth, false)
@@ -99,6 +129,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"REDIS_URL=127.0.0.1:1",
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
+		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
+		"HTTP_PROXY=http://127.0.0.1:1",
+		"HTTPS_PROXY=http://127.0.0.1:1",
+		"NO_PROXY=127.0.0.1,localhost",
 	}
 	var backendLog bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &backendLog, &backendLog
@@ -174,13 +208,20 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-0-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-0-%[1]s@example.invalid');
 DELETE FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid';
 DELETE FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid';
 DELETE FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid';
+DELETE FROM ticketing.tickets WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-0-%[1]s@example.invalid');
+DELETE FROM billing.orders WHERE customer_email='a5-0-%[1]s@example.invalid';
+DELETE FROM audit.stripe_events WHERE event_id='evt_a5_%[1]s';
+DELETE FROM audit.stripe_events WHERE event_id='evt_a5_failed_%[1]s';
 DELETE FROM billing.payment_providers WHERE code='%[2]s';
+DELETE FROM billing.payment_providers WHERE code='stripe' AND name='A5 Isolated Stripe Fake';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
 DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s'));
 DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s');
@@ -645,7 +686,8 @@ COMMIT;`, unique, providerCode))
 	}
 	// Move only this synthetic event into a future sale window after scanner
 	// assertions, then exercise the new public order contract over the full
-	// HTTP/mTLS/Server/DB path. No Stripe intent is requested here.
+	// HTTP/mTLS/Server/DB path. A build-tagged loopback Stripe fake supplies
+	// the positive intent without contacting the real provider.
 	query(fmt.Sprintf("UPDATE ticketing.events SET starts_at=NOW()+INTERVAL '1 day',ends_at=NOW()+INTERVAL '1 day 2 hours' WHERE id=%s", eventID))
 	checkoutTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-checkout-%s',10,'MXN',2,0,0) RETURNING public_uuid", eventID, unique))
 	checkoutEmail := "a5-checkout-" + unique + "@example.invalid"
@@ -679,6 +721,119 @@ COMMIT;`, unique, providerCode))
 	wrongCheckoutBody, _ := json.Marshal(checkoutRequest)
 	if code, response := request(http.MethodPost, "/v1/orders", "", string(wrongCheckoutBody)); code == 200 || response["checkoutProof"] != nil {
 		t.Fatalf("same attempt with different proof was accepted: status=%d", code)
+	}
+	if query("SELECT count(*) FROM billing.payment_providers WHERE code='stripe'") == "0" {
+		query("INSERT INTO billing.payment_providers(code,name) VALUES ('stripe','A5 Isolated Stripe Fake') RETURNING id")
+	}
+	intentBody, _ := json.Marshal(map[string]string{"orderId": firstOrderID, "currency": "MXN", "checkoutProof": checkoutProof})
+	time.Sleep(125 * time.Millisecond)
+	intentCode, intent := request(http.MethodPost, "/v1/payments/intent", "", string(intentBody))
+	if intentCode != 200 || intent["paymentIntentId"] != "pi_a5_isolated" || intent["clientSecret"] != "pi_a5_isolated_secret_test" {
+		t.Fatalf("isolated positive payment intent failed: status=%d", intentCode)
+	}
+	time.Sleep(125 * time.Millisecond)
+	retryCode, retryIntent := request(http.MethodPost, "/v1/payments/intent", "", string(intentBody))
+	if retryCode != 200 || retryIntent["paymentIntentId"] != intent["paymentIntentId"] || fakeIntentCreates.Load() != 1 {
+		t.Fatalf("payment retry created a second intent: status=%d creates=%d", retryCode, fakeIntentCreates.Load())
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id=(SELECT id FROM billing.orders WHERE public_uuid='%s')", firstOrderID)); got != "1" {
+		t.Fatalf("payment retry changed payment count: %s", got)
+	}
+	confirmationBody, _ := json.Marshal(map[string]string{"paymentIntentId": "pi_a5_isolated", "checkoutProof": checkoutProof})
+	if code, confirmation := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 200 || confirmation["orderStatus"] != "pending" || confirmation["paymentStatus"] != "pending" {
+		t.Fatalf("pending checkout was not preserved: %d", code)
+	}
+	// A signed synthetic callback is delivered twice through the public
+	// Gateway route. The second delivery must not issue a second ticket or job.
+	eventPayload, _ := json.Marshal(map[string]any{
+		"id": "evt_a5_" + unique, "object": "event", "type": "payment_intent.succeeded",
+		"data": map[string]any{"object": map[string]any{
+			"id": "pi_a5_isolated", "object": "payment_intent", "status": "succeeded",
+			"metadata": map[string]string{"order_id": firstOrderID},
+		}},
+	})
+	failedPayload, _ := json.Marshal(map[string]any{
+		"id": "evt_a5_failed_" + unique, "object": "event", "type": "payment_intent.payment_failed",
+		"data": map[string]any{"object": map[string]any{
+			"id": "pi_a5_isolated", "object": "payment_intent", "status": "requires_payment_method",
+			"metadata": map[string]string{"order_id": firstOrderID},
+		}},
+	})
+	postSignedWebhook := func(payload []byte) int {
+		t.Helper()
+		timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+		mac := hmac.New(sha256.New, []byte("whsec_a5_isolated_never_used"))
+		_, _ = mac.Write([]byte(timestamp + "." + string(payload)))
+		req, err := http.NewRequest(http.MethodPost, httpServer.URL+"/v1/webhooks/stripe", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Stripe-Signature", "t="+timestamp+",v1="+hex.EncodeToString(mac.Sum(nil)))
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+		return resp.StatusCode
+	}
+	for i := 0; i < 2; i++ {
+		if status := postSignedWebhook(failedPayload); status != 200 {
+			t.Fatalf("synthetic failed-attempt webhook #%d failed: %d", i+1, status)
+		}
+	}
+	if got := query(fmt.Sprintf(`SELECT o.status,o.payment_status,
+		(SELECT count(*) FROM billing.payments p WHERE p.order_id=o.id),
+		(SELECT count(*) FROM ticketing.tickets t WHERE t.order_id=o.id AND t.status='reserved'),
+		(SELECT count(*) FROM notifications.ticket_email_jobs j WHERE j.order_id=o.id)
+		FROM billing.orders o WHERE o.public_uuid='%s'`, firstOrderID)); got != "pending|pending|1|1|0" {
+		t.Fatalf("failed attempt changed pending checkout: %s", got)
+	}
+	for i := 0; i < 2; i++ {
+		if status := postSignedWebhook(eventPayload); status != 200 {
+			lastLog := backendLog.String()
+			if len(lastLog) > 1200 {
+				lastLog = lastLog[len(lastLog)-1200:]
+			}
+			t.Fatalf("signed synthetic payment webhook #%d failed: %d; isolated Server tail: %s", i+1, status, lastLog)
+		}
+	}
+	if got := query(fmt.Sprintf(`SELECT o.status,o.payment_status,
+		(SELECT count(*) FROM billing.payments p WHERE p.order_id=o.id),
+		(SELECT count(*) FROM ticketing.tickets t WHERE t.order_id=o.id AND t.status='sold'),
+		(SELECT count(*) FROM notifications.ticket_email_jobs j WHERE j.order_id=o.id),
+		(SELECT count(*) FROM audit.stripe_events WHERE event_id IN ('evt_a5_%[1]s','evt_a5_failed_%[1]s'))
+		FROM billing.orders o WHERE o.public_uuid='%[2]s'`, unique, firstOrderID)); got != "completed|paid|1|1|1|2" {
+		t.Fatalf("synthetic paid purchase created unexpected rows: %s", got)
+	}
+	if code, confirmation := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 200 || confirmation["orderStatus"] != "completed" || confirmation["paymentStatus"] != "paid" {
+		t.Fatalf("synthetic paid confirmation failed: %d", code)
+	}
+	query(fmt.Sprintf(`UPDATE billing.orders SET metadata=jsonb_set(metadata,'{checkout_proof_expires_at}','"2020-01-01T00:00:00Z"'::jsonb) WHERE public_uuid='%s' RETURNING id`, firstOrderID))
+	if code, private := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 404 || private["customerEmail"] != nil || private["items"] != nil {
+		t.Fatalf("expired guest proof exposed checkout: %d", code)
+	}
+	registeredProofBytes := make([]byte, 32)
+	if _, err := rand.Read(registeredProofBytes); err != nil {
+		t.Fatal(err)
+	}
+	registeredProof := base64.RawURLEncoding.EncodeToString(registeredProofBytes)
+	registeredBody, _ := json.Marshal(map[string]any{
+		"customerEmail": buyers[0].email, "customerName": "Synthetic Buyer",
+		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
+		"checkoutAttemptId": uuid.NewString(), "checkoutProof": registeredProof,
+	})
+	code, registered := request(http.MethodPost, "/v1/orders", buyers[0].token, string(registeredBody))
+	if code != 200 || registered["publicId"] == nil || registered["checkoutProof"] != registeredProof {
+		t.Fatalf("authenticated checkout failed: %d", code)
+	}
+	code, registeredReplay := request(http.MethodPost, "/v1/orders", buyers[0].token, string(registeredBody))
+	if code != 200 || registeredReplay["publicId"] != registered["publicId"] {
+		t.Fatalf("authenticated checkout replay changed order: %d", code)
+	}
+	if got := query(fmt.Sprintf(`SELECT count(*),(SELECT count(*) FROM ticketing.tickets WHERE order_id=o.id),
+		(o.customer_id IS NOT NULL)::text FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id`, registered["publicId"])); got != "1|1|true" {
+		t.Fatalf("authenticated checkout ownership/count mismatch: %s", got)
 	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
