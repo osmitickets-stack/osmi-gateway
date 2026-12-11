@@ -54,7 +54,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|17|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|18|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 
@@ -173,14 +173,17 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		query(fmt.Sprintf(`BEGIN;
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
+DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
 DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
+DELETE FROM billing.order_items WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
 DELETE FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid';
 DELETE FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid';
+DELETE FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid';
 DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
-DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s'));
-DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s');
+DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s'));
+DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s');
 DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
@@ -639,6 +642,43 @@ COMMIT;`, unique, providerCode))
 		t.Fatalf("revoked staff event discovery failed: %d", code)
 	} else if events, ok := result["events"].([]any); !ok || len(events) != 0 {
 		t.Fatal("revoked staff still saw an event")
+	}
+	// Move only this synthetic event into a future sale window after scanner
+	// assertions, then exercise the new public order contract over the full
+	// HTTP/mTLS/Server/DB path. No Stripe intent is requested here.
+	query(fmt.Sprintf("UPDATE ticketing.events SET starts_at=NOW()+INTERVAL '1 day',ends_at=NOW()+INTERVAL '1 day 2 hours' WHERE id=%s", eventID))
+	checkoutTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-checkout-%s',10,'MXN',2,0,0) RETURNING public_uuid", eventID, unique))
+	checkoutEmail := "a5-checkout-" + unique + "@example.invalid"
+	attemptID := uuid.NewString()
+	checkoutProofBytes := make([]byte, 32)
+	if _, err := rand.Read(checkoutProofBytes); err != nil {
+		t.Fatal(err)
+	}
+	checkoutProof := base64.RawURLEncoding.EncodeToString(checkoutProofBytes)
+	checkoutRequest := map[string]any{
+		"customerEmail": checkoutEmail, "customerName": "A5 Synthetic Checkout",
+		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
+		"checkoutAttemptId": attemptID, "checkoutProof": checkoutProof,
+	}
+	checkoutBody, _ := json.Marshal(checkoutRequest)
+	time.Sleep(125 * time.Millisecond)
+	firstCode, firstOrder := request(http.MethodPost, "/v1/orders", "", string(checkoutBody))
+	if firstCode != 200 || firstOrder["publicId"] == nil || firstOrder["checkoutProof"] != checkoutProof {
+		t.Fatalf("synthetic checkout creation failed: status=%d", firstCode)
+	}
+	firstOrderID := firstOrder["publicId"].(string)
+	time.Sleep(125 * time.Millisecond)
+	secondCode, secondOrder := request(http.MethodPost, "/v1/orders", "", string(checkoutBody))
+	if secondCode != 200 || secondOrder["publicId"] != firstOrderID || secondOrder["checkoutProof"] != checkoutProof {
+		t.Fatalf("HTTP retry created another order: status=%d", secondCode)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*),(SELECT count(*) FROM ticketing.tickets WHERE order_id=o.id),(SELECT reserved_quantity FROM ticketing.ticket_types WHERE public_uuid='%s') FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id", checkoutTypeID, firstOrderID)); got != "1|1|1" {
+		t.Fatalf("HTTP replay changed order/ticket/reservation counts: %q", got)
+	}
+	checkoutRequest["checkoutProof"] = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	wrongCheckoutBody, _ := json.Marshal(checkoutRequest)
+	if code, response := request(http.MethodPost, "/v1/orders", "", string(wrongCheckoutBody)); code == 200 || response["checkoutProof"] != nil {
+		t.Fatalf("same attempt with different proof was accepted: status=%d", code)
 	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
 		t.Fatalf("owner profile read: %d", code)
