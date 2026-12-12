@@ -389,6 +389,9 @@ COMMIT;`, unique, providerCode))
 	beforeTicket := query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID))
 	beforeEvent := query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
 	beforeStock := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID))
+	beforeFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
+	beforeProfiles := query(fmt.Sprintf("SELECT (SELECT row_to_json(u)::text FROM auth.users u WHERE public_uuid='%s'), (SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s')", buyers[0].id, ownerCustomerPublicID))
+	beforeManagement := query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)")
 	// Every request below must fail before any state transition. These are
 	// synthetic local records; no payment or real credential is involved.
 	for _, tc := range []struct {
@@ -408,6 +411,30 @@ COMMIT;`, unique, providerCode))
 		{"buyer other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[0].token, `{"name":"tamper"}`, 403},
 		{"staff other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[2].token, `{"name":"tamper"}`, 403},
 		{"organizer other event edit", "PATCH", "/v1/events/" + otherEventID, buyers[3].token, `{"name":"tamper"}`, 403},
+		{"guest direct payment", "POST", "/v1/payments", "", `{}`, 401},
+		{"buyer direct payment", "POST", "/v1/payments", buyers[0].token, `{}`, 403},
+		{"other buyer direct payment", "POST", "/v1/payments", buyers[1].token, `{}`, 403},
+		{"staff direct payment", "POST", "/v1/payments", buyers[2].token, `{}`, 403},
+		{"organizer direct payment", "POST", "/v1/payments", buyers[3].token, `{}`, 403},
+		{"admin invalid direct payment", "POST", "/v1/payments", buyers[4].token, `{}`, 400},
+		{"buyer create customer", "POST", "/v1/customers", buyers[0].token, `{}`, 403},
+		{"staff create customer", "POST", "/v1/customers", buyers[2].token, `{}`, 403},
+		{"organizer create customer", "POST", "/v1/customers", buyers[3].token, `{}`, 403},
+		{"buyer edit other user", "PATCH", "/v1/users/" + buyers[1].id, buyers[0].token, `{"name":"tamper"}`, 404},
+		{"staff edit buyer user", "PATCH", "/v1/users/" + buyers[0].id, buyers[2].token, `{"name":"tamper"}`, 404},
+		{"organizer edit buyer user", "PATCH", "/v1/users/" + buyers[0].id, buyers[3].token, `{"name":"tamper"}`, 404},
+		{"buyer create event", "POST", "/v1/events", buyers[0].token, `{}`, 403},
+		{"staff create event", "POST", "/v1/events", buyers[2].token, `{}`, 403},
+		{"buyer create category", "POST", "/v1/categories", buyers[0].token, `{"eventId":"` + eventPublicID + `","name":"tamper"}`, 403},
+		{"staff create category", "POST", "/v1/categories", buyers[2].token, `{"eventId":"` + eventPublicID + `","name":"tamper"}`, 403},
+		{"organizer create other category", "POST", "/v1/categories", buyers[3].token, `{"eventId":"` + otherEventID + `","name":"tamper"}`, 403},
+		{"buyer create type", "POST", "/v1/ticket-types", buyers[0].token, `{"eventId":"` + eventPublicID + `","name":"tamper"}`, 403},
+		{"staff create type", "POST", "/v1/ticket-types", buyers[2].token, `{"eventId":"` + eventPublicID + `","name":"tamper"}`, 403},
+		{"organizer create other type", "POST", "/v1/ticket-types", buyers[3].token, `{"eventId":"` + otherEventID + `","name":"tamper"}`, 403},
+		{"buyer ticket status alias", "PATCH", "/v1/tickets/" + ticketID + "/status", buyers[0].token, `{"status":"refunded"}`, 501},
+		{"admin ticket status alias", "PATCH", "/v1/tickets/" + ticketID + "/status", buyers[4].token, `{"status":"refunded"}`, 501},
+		{"buyer delete type alias", "DELETE", "/v1/ticket-types/" + uuid.NewString(), buyers[0].token, `{}`, 501},
+		{"admin delete type alias", "DELETE", "/v1/ticket-types/" + uuid.NewString(), buyers[4].token, `{}`, 501},
 		{"guest standalone reserve", "POST", "/v1/tickets/reserve", "", `{}`, 401},
 		{"buyer standalone reserve", "POST", "/v1/tickets/reserve", buyers[0].token, `{}`, 501},
 		{"admin standalone reserve", "POST", "/v1/tickets/reserve", buyers[4].token, `{}`, 501},
@@ -435,6 +462,50 @@ COMMIT;`, unique, providerCode))
 	}
 	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
 		t.Fatal("rejected writes changed inventory")
+	}
+	if got := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)"); got != beforeFinancial {
+		t.Fatal("rejected writes changed financial rows")
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT row_to_json(u)::text FROM auth.users u WHERE public_uuid='%s'), (SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s')", buyers[0].id, ownerCustomerPublicID)); got != beforeProfiles {
+		t.Fatal("rejected writes changed buyer/profile rows")
+	}
+	if got := query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)"); got != beforeManagement {
+		t.Fatal("rejected writes created management rows")
+	}
+	// Permitted profile and attendee writes must reach the database without
+	// granting financial, staff or ticket-state permissions to the actor.
+	for _, tc := range []struct {
+		name, path, token, body string
+	}{
+		{"buyer own profile", "/v1/users/" + buyers[0].id, buyers[0].token, `{"name":"A5 Owner Managed","email":"forged@example.invalid","role":"admin"}`},
+		{"administrator other profile", "/v1/users/" + buyers[1].id, buyers[4].token, `{"name":"A5 Admin Managed"}`},
+		{"administrator customer", "/v1/customers/" + ownerCustomerPublicID, buyers[4].token, `{"name":"A5 Customer Managed"}`},
+		{"administrator attendee", "/v1/tickets/" + ticketID, buyers[4].token, `{"attendeeName":"A5 Attendee Managed"}`},
+	} {
+		t.Run("permitted write/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			if code, _ := request(http.MethodPatch, tc.path, tc.token, tc.body); code != 200 {
+				t.Fatalf("permitted PATCH %s returned %d", tc.path, code)
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT username,email,is_staff,is_superuser FROM auth.users WHERE public_uuid='%s'", buyers[0].id)); got != "A5 Owner Managed|"+buyers[0].email+"|f|f" {
+		t.Fatalf("buyer profile write changed identity or privilege: %q", got)
+	}
+	if got := query(fmt.Sprintf("SELECT username,email,is_staff,is_superuser FROM auth.users WHERE public_uuid='%s'", buyers[1].id)); got != "A5 Admin Managed|"+buyers[1].email+"|f|f" {
+		t.Fatalf("administrator profile write changed identity or privilege: %q", got)
+	}
+	if got := query(fmt.Sprintf("SELECT full_name,user_id=%s FROM crm.customers WHERE public_uuid='%s'", query(fmt.Sprintf("SELECT id FROM auth.users WHERE public_uuid='%s'", buyers[0].id)), ownerCustomerPublicID)); got != "A5 Customer Managed|t" {
+		t.Fatalf("administrator customer write changed ownership: %q", got)
+	}
+	if got := query(fmt.Sprintf("SELECT attendee_name,status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)); got != "A5 Attendee Managed|sold|t|"+oldQR {
+		t.Fatalf("administrator attendee write changed ticket state/QR: %q", got)
+	}
+	if got := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)"); got != beforeFinancial {
+		t.Fatal("permitted profile writes changed financial rows")
+	}
+	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
+		t.Fatal("permitted profile writes changed inventory")
 	}
 	validationBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID})
 	checkInBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID, "method": "qr_code", "location": "main_gate"})
@@ -898,9 +969,26 @@ COMMIT;`, unique, providerCode))
 	if code, _ := request(http.MethodGet, "/v1/customers", forged, ""); code != 403 {
 		t.Fatalf("client claims overrode database role: %d", code)
 	}
+	lateFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
+	lateCustomer := query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID))
+	if code, _ := request(http.MethodPost, "/v1/payments", forged, `{}`); code != 403 {
+		t.Fatalf("forged admin claims reached direct payment: %d", code)
+	}
+	if code, _ := request(http.MethodPatch, "/v1/customers/"+ownerCustomerPublicID, forged, `{"name":"tamper"}`); code != 403 {
+		t.Fatalf("forged admin claims changed customer: %d", code)
+	}
+	if got := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)"); got != lateFinancial {
+		t.Fatal("forged claims changed financial rows")
+	}
+	if got := query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID)); got != lateCustomer {
+		t.Fatal("forged claims changed customer row")
+	}
 	query(fmt.Sprintf("UPDATE auth.users SET is_active=false WHERE email='%s'", buyers[0].email))
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code == 200 {
 		t.Fatal("inactive buyer retained profile access")
+	}
+	if code, _ := request(http.MethodPatch, "/v1/users/"+buyers[0].id, buyers[0].token, `{"name":"tamper"}`); code == 200 {
+		t.Fatal("inactive buyer retained profile write access")
 	}
 	t.Log("A5 live-stack registration, ticket QR, read-only access, A/B, forged claims and inactive user: PASS")
 }
