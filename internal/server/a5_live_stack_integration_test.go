@@ -220,6 +220,7 @@ DELETE FROM ticketing.tickets WHERE order_id IN (SELECT id FROM billing.orders W
 DELETE FROM billing.orders WHERE customer_email='a5-0-%[1]s@example.invalid';
 DELETE FROM audit.stripe_events WHERE event_id='evt_a5_%[1]s';
 DELETE FROM audit.stripe_events WHERE event_id='evt_a5_failed_%[1]s';
+DELETE FROM audit.stripe_events WHERE event_id='evt_a5_late_failed_%[1]s';
 DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM billing.payment_providers WHERE code='stripe' AND name='A5 Isolated Stripe Fake';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
@@ -697,10 +698,16 @@ COMMIT;`, unique, providerCode))
 		t.Fatal(err)
 	}
 	checkoutProof := base64.RawURLEncoding.EncodeToString(checkoutProofBytes)
+	recoveryBytes := make([]byte, 32)
+	if _, err := rand.Read(recoveryBytes); err != nil {
+		t.Fatal(err)
+	}
+	recoveryKey := base64.RawURLEncoding.EncodeToString(recoveryBytes)
 	checkoutRequest := map[string]any{
 		"customerEmail": checkoutEmail, "customerName": "A5 Synthetic Checkout",
 		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
 		"checkoutAttemptId": attemptID, "checkoutProof": checkoutProof,
+		"checkoutRecoveryKey": recoveryKey,
 	}
 	checkoutBody, _ := json.Marshal(checkoutRequest)
 	time.Sleep(125 * time.Millisecond)
@@ -709,6 +716,14 @@ COMMIT;`, unique, providerCode))
 		t.Fatalf("synthetic checkout creation failed: status=%d", firstCode)
 	}
 	firstOrderID := firstOrder["publicId"].(string)
+	releaseBody, _ := json.Marshal(map[string]string{"checkoutAttemptId": attemptID, "checkoutRecoveryKey": recoveryKey})
+	wrongReleaseBody, _ := json.Marshal(map[string]string{"checkoutAttemptId": attemptID, "checkoutRecoveryKey": checkoutProof})
+	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(releaseBody)); code != 200 || len(state) > 1 || (len(state) == 1 && state["safeToStartNew"] != false) {
+		t.Fatalf("active checkout release disclosed state: status=%d fields=%d", code, len(state))
+	}
+	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(wrongReleaseBody)); code != 200 || len(state) > 1 || (len(state) == 1 && state["safeToStartNew"] != false) {
+		t.Fatalf("wrong recovery key disclosed state: status=%d fields=%d", code, len(state))
+	}
 	time.Sleep(125 * time.Millisecond)
 	secondCode, secondOrder := request(http.MethodPost, "/v1/orders", "", string(checkoutBody))
 	if secondCode != 200 || secondOrder["publicId"] != firstOrderID || secondOrder["checkoutProof"] != checkoutProof {
@@ -789,25 +804,53 @@ COMMIT;`, unique, providerCode))
 		FROM billing.orders o WHERE o.public_uuid='%s'`, firstOrderID)); got != "pending|pending|1|1|0" {
 		t.Fatalf("failed attempt changed pending checkout: %s", got)
 	}
+	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(releaseBody)); code != 200 || len(state) > 1 || (len(state) == 1 && state["safeToStartNew"] != false) {
+		t.Fatalf("failed callback released still-active intent: status=%d fields=%d", code, len(state))
+	}
+	// Distinct success and late failure callbacks can arrive at the same
+	// instant. Neither order of arrival may create a second payment or ticket.
+	lateFailedPayload, _ := json.Marshal(map[string]any{
+		"id": "evt_a5_late_failed_" + unique, "object": "event", "type": "payment_intent.payment_failed",
+		"data": map[string]any{"object": map[string]any{
+			"id": "pi_a5_isolated", "object": "payment_intent", "status": "requires_payment_method",
+			"metadata": map[string]string{"order_id": firstOrderID},
+		}},
+	})
+	callbackStart := make(chan struct{})
+	callbackResults := make(chan int, 2)
+	for _, payload := range [][]byte{eventPayload, lateFailedPayload} {
+		payload := payload
+		go func() {
+			<-callbackStart
+			callbackResults <- postSignedWebhook(payload)
+		}()
+	}
+	close(callbackStart)
 	for i := 0; i < 2; i++ {
-		if status := postSignedWebhook(eventPayload); status != 200 {
+		if status := <-callbackResults; status != 200 {
 			lastLog := backendLog.String()
 			if len(lastLog) > 1200 {
 				lastLog = lastLog[len(lastLog)-1200:]
 			}
-			t.Fatalf("signed synthetic payment webhook #%d failed: %d; isolated Server tail: %s", i+1, status, lastLog)
+			t.Fatalf("concurrent distinct synthetic callback #%d failed: %d; isolated Server tail: %s", i+1, status, lastLog)
 		}
+	}
+	if status := postSignedWebhook(eventPayload); status != 200 {
+		t.Fatalf("duplicate success webhook failed: %d", status)
 	}
 	if got := query(fmt.Sprintf(`SELECT o.status,o.payment_status,
 		(SELECT count(*) FROM billing.payments p WHERE p.order_id=o.id),
 		(SELECT count(*) FROM ticketing.tickets t WHERE t.order_id=o.id AND t.status='sold'),
 		(SELECT count(*) FROM notifications.ticket_email_jobs j WHERE j.order_id=o.id),
-		(SELECT count(*) FROM audit.stripe_events WHERE event_id IN ('evt_a5_%[1]s','evt_a5_failed_%[1]s'))
-		FROM billing.orders o WHERE o.public_uuid='%[2]s'`, unique, firstOrderID)); got != "completed|paid|1|1|1|2" {
+		(SELECT count(*) FROM audit.stripe_events WHERE event_id IN ('evt_a5_%[1]s','evt_a5_failed_%[1]s','evt_a5_late_failed_%[1]s'))
+		FROM billing.orders o WHERE o.public_uuid='%[2]s'`, unique, firstOrderID)); got != "completed|paid|1|1|1|3" {
 		t.Fatalf("synthetic paid purchase created unexpected rows: %s", got)
 	}
 	if code, confirmation := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 200 || confirmation["orderStatus"] != "completed" || confirmation["paymentStatus"] != "paid" {
 		t.Fatalf("synthetic paid confirmation failed: %d", code)
+	}
+	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(releaseBody)); code != 200 || state["safeToStartNew"] != true || len(state) != 1 {
+		t.Fatalf("paid checkout did not release limited browser marker: status=%d fields=%d", code, len(state))
 	}
 	query(fmt.Sprintf(`UPDATE billing.orders SET metadata=jsonb_set(metadata,'{checkout_proof_expires_at}','"2020-01-01T00:00:00Z"'::jsonb) WHERE public_uuid='%s' RETURNING id`, firstOrderID))
 	if code, private := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 404 || private["customerEmail"] != nil || private["items"] != nil {

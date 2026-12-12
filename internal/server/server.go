@@ -39,6 +39,7 @@ var publicRoutes = []middleware.PublicRoute{
 	{Method: http.MethodGet, Path: "/v1/ticket-types"},
 	{Method: http.MethodGet, Path: "/v1/ticket-types/{id}"},
 	{Method: http.MethodPost, Path: "/v1/orders"},
+	{Method: http.MethodPost, Path: "/v1/checkout-attempts/release-check"},
 	{Method: http.MethodPost, Path: "/v1/orders/{order_id}/confirmation"},
 	{Method: http.MethodPost, Path: "/v1/payments/intent"},
 	{Method: http.MethodPost, Path: "/v1/webhooks/stripe", DedicatedAuth: true},
