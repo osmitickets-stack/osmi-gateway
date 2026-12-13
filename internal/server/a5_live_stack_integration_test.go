@@ -225,8 +225,9 @@ DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM billing.payment_providers WHERE code='stripe' AND name='A5 Isolated Stripe Fake';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
 DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s'));
-DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s');
-DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
+DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s','A5-managed-type-%[1]s');
+DELETE FROM ticketing.categories WHERE event_id IN (SELECT public_uuid FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-%[1]s','a5-admin-%[1]s'));
+DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-%[1]s','a5-admin-%[1]s','a5-denied-%[1]s');
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
@@ -262,10 +263,12 @@ COMMIT;`, unique, providerCode))
 	organizerInternalID := query(fmt.Sprintf("SELECT id FROM auth.users WHERE email='%s'", buyers[3].email))
 	query(fmt.Sprintf("UPDATE auth.users SET is_staff=true,is_superuser=true WHERE email='%s' RETURNING id", buyers[4].email))
 	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email,user_id,approval_status,is_verified,verification_status) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid',%s,'approved',true,'verified') RETURNING id", unique, organizerInternalID))
+	organizerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.organizers WHERE id=%s", organizerID))
 	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING id", organizerID, unique))
 	eventPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE id=%s", eventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", eventID, staffInternalID))
 	otherOrganizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES ('A5 Other','a5-b-%s','a5-b@example.invalid') RETURNING id", unique))
+	otherOrganizerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.organizers WHERE id=%s", otherOrganizerID))
 	otherEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-b-%s','A5 Other',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING public_uuid", otherOrganizerID, unique))
 	otherEventInternalID := query(fmt.Sprintf("SELECT id FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", otherEventInternalID, otherStaffInternalID))
@@ -507,6 +510,91 @@ COMMIT;`, unique, providerCode))
 	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
 		t.Fatal("permitted profile writes changed inventory")
 	}
+	// Positive management writes: the approved organizer owns A, while the
+	// administrator may create for B. Every insert is checked against the
+	// guarded database, and the fixture cleanup names only these records.
+	managementCounts := func() string {
+		t.Helper()
+		return query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types)")
+	}
+	managementBefore := managementCounts()
+	start := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	end := time.Now().UTC().Add(26 * time.Hour).Format(time.RFC3339)
+	createEvent := func(name, organizer, token string) string {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"name": name, "organizerId": organizer, "startDate": start, "endDate": end, "timezone": "UTC", "visibility": "private"})
+		time.Sleep(125 * time.Millisecond)
+		code, _ := request(http.MethodPost, "/v1/events", token, string(body))
+		if code != 200 {
+			t.Fatalf("authorized event creation returned %d", code)
+		}
+		return query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE slug='%s'", name))
+	}
+	managedEvent := createEvent("a5-managed-"+unique, organizerPublicID, buyers[3].token)
+	adminEvent := createEvent("a5-admin-"+unique, otherOrganizerPublicID, buyers[4].token)
+	if managedEvent == "" || adminEvent == "" || managedEvent == adminEvent {
+		t.Fatal("authorized event creation did not persist distinct events")
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT count(*) FROM ticketing.events WHERE public_uuid='%s' AND organizer_id=%s AND status='draft'),(SELECT count(*) FROM ticketing.events WHERE public_uuid='%s' AND organizer_id=%s AND status='draft')", managedEvent, organizerID, adminEvent, otherOrganizerID)); got != "1|1" {
+		t.Fatalf("created events have wrong owner or state: %s", got)
+	}
+	categoryName := "A5-managed-category-" + unique
+	categoryBody, _ := json.Marshal(map[string]string{"eventId": eventPublicID, "name": categoryName})
+	if code, _ := request(http.MethodPost, "/v1/categories", buyers[3].token, string(categoryBody)); code != 200 {
+		t.Fatalf("authorized category creation returned %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM ticketing.categories WHERE name='%s' AND event_id='%s'", categoryName, eventPublicID)); got != "1" {
+		t.Fatalf("authorized category owner/count: %s", got)
+	}
+	typeName := "A5-managed-type-" + unique
+	typeBody, _ := json.Marshal(map[string]any{"eventId": eventPublicID, "name": typeName, "ticketClass": "general", "basePrice": 10, "currency": "MXN", "totalQuantity": 3, "minPerOrder": 1, "maxPerOrder": 2, "saleStartsAt": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "isActive": true})
+	if code, _ := request(http.MethodPost, "/v1/ticket-types", buyers[3].token, string(typeBody)); code != 200 {
+		t.Fatalf("authorized ticket type creation returned %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*),min(total_quantity),min(reserved_quantity),min(sold_quantity) FROM ticketing.ticket_types WHERE name='%s' AND event_id=%s", typeName, eventID)); got != "1|3|0|0" {
+		t.Fatalf("authorized type changed unexpected stock or scope: %s", got)
+	}
+	beforeParts, afterParts := strings.Split(managementBefore, "|"), strings.Split(managementCounts(), "|")
+	if len(beforeParts) != 3 || len(afterParts) != 3 {
+		t.Fatal("invalid management count snapshot")
+	}
+	for i, increment := range []int{2, 1, 1} {
+		before, errBefore := strconv.Atoi(beforeParts[i])
+		after, errAfter := strconv.Atoi(afterParts[i])
+		if errBefore != nil || errAfter != nil || after != before+increment {
+			t.Fatalf("management count %d changed unexpectedly", i)
+		}
+	}
+	if got := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)"); got != beforeFinancial {
+		t.Fatal("management writes changed financial rows")
+	}
+	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
+		t.Fatal("management writes changed existing inventory")
+	}
+	// Revoking organizer approval must invalidate the still-valid JWT on
+	// every equivalent management write, including its own event.
+	blockedEventBody, _ := json.Marshal(map[string]any{"name": "a5-denied-" + unique, "organizerId": organizerPublicID, "startDate": start, "endDate": end, "timezone": "UTC", "visibility": "private"})
+	for _, approval := range []string{"pending", "rejected"} {
+		query(fmt.Sprintf("UPDATE ticketing.organizers SET approval_status='%s' WHERE id=%s RETURNING id", approval, organizerID))
+		deniedManagement := managementCounts()
+		deniedEvent := query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID))
+		deniedFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
+		for _, tc := range []struct{ method, path, body string }{
+			{http.MethodPost, "/v1/events", string(blockedEventBody)},
+			{http.MethodPatch, "/v1/events/" + eventPublicID, `{"name":"tamper"}`},
+			{http.MethodPost, "/v1/categories", string(categoryBody)},
+			{http.MethodPost, "/v1/ticket-types", string(typeBody)},
+		} {
+			time.Sleep(125 * time.Millisecond)
+			if code, _ := request(tc.method, tc.path, buyers[3].token, tc.body); code != 403 {
+				t.Fatalf("%s organizer reached %s %s: %d", approval, tc.method, tc.path, code)
+			}
+		}
+		if managementCounts() != deniedManagement || query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID)) != deniedEvent || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != deniedFinancial {
+			t.Fatalf("%s organizer changed persisted management or financial state", approval)
+		}
+	}
+	query(fmt.Sprintf("UPDATE ticketing.organizers SET approval_status='approved' WHERE id=%s RETURNING id", organizerID))
 	validationBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID})
 	checkInBody, _ := json.Marshal(map[string]string{"credential": oldQR, "eventId": eventPublicID, "method": "qr_code", "location": "main_gate"})
 	rowSnapshot := func() string {
@@ -811,6 +899,27 @@ COMMIT;`, unique, providerCode))
 	if query("SELECT count(*) FROM billing.payment_providers WHERE code='stripe'") == "0" {
 		query("INSERT INTO billing.payment_providers(code,name) VALUES ('stripe','A5 Isolated Stripe Fake') RETURNING id")
 	}
+	// The privileged legacy payment route must use the same locked order and
+	// loopback provider. A subsequent guest intent request with its private
+	// checkout proof must reuse this one intent, not reserve or charge again.
+	adminPaymentBody, _ := json.Marshal(map[string]any{"orderId": firstOrderID, "amount": 10, "currency": "MXN", "paymentMethod": "card", "paymentProvider": "stripe"})
+	beforeAdminPayment := query(fmt.Sprintf("SELECT (SELECT count(*) FROM billing.orders WHERE public_uuid='%s'),(SELECT count(*) FROM billing.payments WHERE order_id=(SELECT id FROM billing.orders WHERE public_uuid='%s')),(SELECT reserved_quantity FROM ticketing.ticket_types WHERE public_uuid='%s')", firstOrderID, firstOrderID, checkoutTypeID))
+	if beforeAdminPayment != "1|0|1" {
+		t.Fatalf("admin payment fixture was not pending and reserved: %s", beforeAdminPayment)
+	}
+	time.Sleep(125 * time.Millisecond)
+	code, adminPayment := request(http.MethodPost, "/v1/payments", buyers[4].token, string(adminPaymentBody))
+	if code != 200 || adminPayment["paymentId"] == nil || adminPayment["status"] != "processing" || fakeIntentCreates.Load() != 1 {
+		t.Fatalf("authorized isolated direct payment failed: status=%d creates=%d", code, fakeIntentCreates.Load())
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT count(*) FROM billing.orders WHERE public_uuid='%s'),(SELECT count(*) FROM billing.payments WHERE order_id=(SELECT id FROM billing.orders WHERE public_uuid='%s')),(SELECT reserved_quantity FROM ticketing.ticket_types WHERE public_uuid='%s')", firstOrderID, firstOrderID, checkoutTypeID)); got != "1|1|1" {
+		t.Fatalf("direct payment changed order/payment/reservation counts: %s", got)
+	}
+	time.Sleep(125 * time.Millisecond)
+	code, adminPaymentRetry := request(http.MethodPost, "/v1/payments", buyers[4].token, string(adminPaymentBody))
+	if code != 200 || adminPaymentRetry["paymentId"] != adminPayment["paymentId"] || fakeIntentCreates.Load() != 1 {
+		t.Fatalf("admin payment retry created another intent: status=%d creates=%d", code, fakeIntentCreates.Load())
+	}
 	intentBody, _ := json.Marshal(map[string]string{"orderId": firstOrderID, "currency": "MXN", "checkoutProof": checkoutProof})
 	time.Sleep(125 * time.Millisecond)
 	intentCode, intent := request(http.MethodPost, "/v1/payments/intent", "", string(intentBody))
@@ -989,6 +1098,46 @@ COMMIT;`, unique, providerCode))
 	}
 	if code, _ := request(http.MethodPatch, "/v1/users/"+buyers[0].id, buyers[0].token, `{"name":"tamper"}`); code == 200 {
 		t.Fatal("inactive buyer retained profile write access")
+	}
+	// A valid JWT does not keep an inactive staff member, organizer or admin
+	// authorized on equivalent management, payment and scanner paths.
+	for _, actor := range []struct {
+		index  int
+		routes []struct{ method, path, body string }
+	}{
+		{2, []struct{ method, path, body string }{
+			{http.MethodPost, "/v1/tickets/validate", string(validationBody)},
+			{http.MethodPost, "/v1/categories", string(categoryBody)},
+			{http.MethodPost, "/v1/payments", string(adminPaymentBody)},
+		}},
+		{3, []struct{ method, path, body string }{
+			{http.MethodPost, "/v1/events", string(blockedEventBody)},
+			{http.MethodPatch, "/v1/events/" + eventPublicID, `{"name":"tamper"}`},
+			{http.MethodPost, "/v1/categories", string(categoryBody)},
+			{http.MethodPost, "/v1/ticket-types", string(typeBody)},
+		}},
+		{4, []struct{ method, path, body string }{
+			{http.MethodPost, "/v1/payments", string(adminPaymentBody)},
+			{http.MethodPatch, "/v1/customers/" + ownerCustomerPublicID, `{"name":"tamper"}`},
+			{http.MethodPatch, "/v1/events/" + otherEventID, `{"name":"tamper"}`},
+			{http.MethodPost, "/v1/categories", string(categoryBody)},
+			{http.MethodPost, "/v1/ticket-types", string(typeBody)},
+		}},
+	} {
+		query(fmt.Sprintf("UPDATE auth.users SET is_active=false WHERE email='%s' RETURNING id", buyers[actor.index].email))
+		beforeManagement := managementCounts()
+		beforeFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
+		beforeEvent := query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID))
+		beforeCustomer := query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID))
+		for _, route := range actor.routes {
+			time.Sleep(125 * time.Millisecond)
+			if code, _ := request(route.method, route.path, buyers[actor.index].token, route.body); code != 401 {
+				t.Fatalf("inactive actor %d reached %s %s: %d", actor.index, route.method, route.path, code)
+			}
+		}
+		if managementCounts() != beforeManagement || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID)) != beforeEvent || query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID)) != beforeCustomer {
+			t.Fatalf("inactive actor %d changed persisted state", actor.index)
+		}
 	}
 	t.Log("A5 live-stack registration, ticket QR, read-only access, A/B, forged claims and inactive user: PASS")
 }
