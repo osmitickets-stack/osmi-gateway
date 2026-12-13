@@ -3,6 +3,7 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 
 	"github.com/osmitickets-stack/osmi-gateway/internal/middleware"
@@ -25,6 +26,29 @@ func TestCustomerRecordsAreNotPublicRoutes(t *testing.T) {
 		if response.Code != http.StatusUnauthorized {
 			t.Fatalf("%s %s returned %d; wanted 401", tc.method, tc.path, response.Code)
 		}
+	}
+}
+
+// A public path is public only with its declared method. This includes paths
+// that also have a different, private operation such as /v1/users or events.
+func TestPublicRouteWrongMethodsRemainPrivate(t *testing.T) {
+	handler := middleware.AuthWithPublicRoutes(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), publicRoutes, "test-only-secret", nil)
+	parameter := regexp.MustCompile(`\{[^}]+\}`)
+	for _, route := range publicRoutes {
+		method := http.MethodGet
+		if route.Method == http.MethodGet {
+			method = http.MethodPatch
+		}
+		path := parameter.ReplaceAllString(route.Path, "synthetic")
+		t.Run(method+" "+path, func(t *testing.T) {
+			out := httptest.NewRecorder()
+			handler.ServeHTTP(out, httptest.NewRequest(method, path, nil))
+			if out.Code != http.StatusUnauthorized {
+				t.Fatalf("wrong method became public: status=%d", out.Code)
+			}
+		})
 	}
 }
 

@@ -225,10 +225,11 @@ DELETE FROM billing.payment_providers WHERE code='%[2]s';
 DELETE FROM billing.payment_providers WHERE code='stripe' AND name='A5 Isolated Stripe Fake';
 DELETE FROM ticketing.event_staff WHERE event_id IN (SELECT id FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s'));
 DELETE FROM ticketing.tickets WHERE ticket_type_id IN (SELECT id FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s'));
-DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s','A5-managed-type-%[1]s');
+DELETE FROM ticketing.ticket_types WHERE name IN ('A5-%[1]s','A5-transfer-%[1]s','A5-checkout-%[1]s','A5-managed-type-%[1]s','A5-admin-type-%[1]s');
 DELETE FROM ticketing.categories WHERE event_id IN (SELECT public_uuid FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-%[1]s','a5-admin-%[1]s'));
 DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-%[1]s','a5-admin-%[1]s','a5-denied-%[1]s');
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
+DELETE FROM crm.customers WHERE email='a5-admin-created-%[1]s@example.invalid';
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
 COMMIT;`, unique, providerCode))
@@ -348,6 +349,8 @@ COMMIT;`, unique, providerCode))
 		{"guest legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", "", 401},
 		{"buyer legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", buyers[0].token, 501},
 		{"admin legacy customer tickets", "GET", "/v1/customers/" + ownerCustomerPublicID + "/tickets", buyers[4].token, 501},
+		{"buyer undeclared ticket code read", "GET", "/v1/tickets/by-code/a5-synthetic", buyers[0].token, 404},
+		{"admin undeclared ticket code read", "GET", "/v1/tickets/by-code/a5-synthetic", buyers[4].token, 404},
 		{"guest customer", "GET", "/v1/customers/" + ownerCustomerPublicID, "", 401},
 		{"buyer own customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[0].token, 200},
 		{"buyer B customer", "GET", "/v1/customers/" + ownerCustomerPublicID, buyers[1].token, 404},
@@ -359,6 +362,16 @@ COMMIT;`, unique, providerCode))
 		{"staff customer list", "GET", "/v1/customers", buyers[2].token, 403},
 		{"organizer customer list", "GET", "/v1/customers", buyers[3].token, 403},
 		{"admin customer list", "GET", "/v1/customers", buyers[4].token, 200},
+		{"buyer customer stats", "GET", "/v1/customers/stats", buyers[0].token, 403},
+		{"staff customer stats", "GET", "/v1/customers/stats", buyers[2].token, 403},
+		{"organizer customer stats", "GET", "/v1/customers/stats", buyers[3].token, 403},
+		{"admin customer stats", "GET", "/v1/customers/stats", buyers[4].token, 200},
+		{"buyer user list", "GET", "/v1/users", buyers[0].token, 403},
+		{"admin user list", "GET", "/v1/users", buyers[4].token, 200},
+		{"buyer ticket stats", "GET", "/v1/tickets/stats/" + eventPublicID, buyers[0].token, 403},
+		{"staff ticket stats", "GET", "/v1/tickets/stats/" + eventPublicID, buyers[2].token, 403},
+		{"organizer ticket stats", "GET", "/v1/tickets/stats/" + eventPublicID, buyers[3].token, 403},
+		{"admin ticket stats", "GET", "/v1/tickets/stats/" + eventPublicID, buyers[4].token, 200},
 		{"staff other user", "GET", "/v1/users/" + buyers[0].id, buyers[2].token, 404},
 		{"organizer other user", "GET", "/v1/users/" + buyers[0].id, buyers[3].token, 404},
 		{"admin other user", "GET", "/v1/users/" + buyers[0].id, buyers[4].token, 200},
@@ -395,6 +408,30 @@ COMMIT;`, unique, providerCode))
 	beforeFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
 	beforeProfiles := query(fmt.Sprintf("SELECT (SELECT row_to_json(u)::text FROM auth.users u WHERE public_uuid='%s'), (SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s')", buyers[0].id, ownerCustomerPublicID))
 	beforeManagement := query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)")
+	// Wrong HTTP verbs on private and financial paths must not select a
+	// neighboring static or variable route and must leave every table intact.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/v1/payments", ""},
+		{http.MethodPatch, "/v1/payments/intent", `{}`},
+		{http.MethodGet, "/v1/orders", ""},
+		{http.MethodGet, "/v1/orders/" + uuid.NewString() + "/confirmation", ""},
+		{http.MethodPost, "/v1/tickets", `{}`},
+		{http.MethodGet, "/v1/tickets/validate", ""},
+		{http.MethodGet, "/v1/tickets/check-in", ""},
+		{http.MethodPost, "/v1/tickets/stats/" + eventPublicID, `{}`},
+		{http.MethodPost, "/v1/customers/stats", `{}`},
+		{http.MethodPost, "/v1/users/" + buyers[0].id, `{}`},
+		{http.MethodPost, "/v1/events/" + otherEventID, `{}`},
+		{http.MethodPatch, "/v1/ticket-types/" + uuid.NewString(), `{}`},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		if code, _ := request(tc.method, tc.path, buyers[4].token, tc.body); code != 404 && code != 405 && code != 501 {
+			t.Fatalf("wrong method %s %s selected a handler: %d", tc.method, tc.path, code)
+		}
+	}
+	if query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)) != beforeTicket || query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID)) != beforeEvent || query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)) != beforeStock || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)") != beforeManagement {
+		t.Fatal("wrong HTTP methods changed persisted state")
+	}
 	// Every request below must fail before any state transition. These are
 	// synthetic local records; no payment or real credential is involved.
 	for _, tc := range []struct {
@@ -421,6 +458,7 @@ COMMIT;`, unique, providerCode))
 		{"organizer direct payment", "POST", "/v1/payments", buyers[3].token, `{}`, 403},
 		{"admin invalid direct payment", "POST", "/v1/payments", buyers[4].token, `{}`, 400},
 		{"buyer create customer", "POST", "/v1/customers", buyers[0].token, `{}`, 403},
+		{"guest create customer", "POST", "/v1/customers", "", `{}`, 401},
 		{"staff create customer", "POST", "/v1/customers", buyers[2].token, `{}`, 403},
 		{"organizer create customer", "POST", "/v1/customers", buyers[3].token, `{}`, 403},
 		{"buyer edit other user", "PATCH", "/v1/users/" + buyers[1].id, buyers[0].token, `{"name":"tamper"}`, 404},
@@ -554,11 +592,27 @@ COMMIT;`, unique, providerCode))
 	if got := query(fmt.Sprintf("SELECT count(*),min(total_quantity),min(reserved_quantity),min(sold_quantity) FROM ticketing.ticket_types WHERE name='%s' AND event_id=%s", typeName, eventID)); got != "1|3|0|0" {
 		t.Fatalf("authorized type changed unexpected stock or scope: %s", got)
 	}
+	adminCategoryName := "A5-admin-category-" + unique
+	adminCategoryBody, _ := json.Marshal(map[string]string{"eventId": otherEventID, "name": adminCategoryName})
+	if code, _ := request(http.MethodPost, "/v1/categories", buyers[4].token, string(adminCategoryBody)); code != 200 {
+		t.Fatalf("administrator category creation returned %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM ticketing.categories WHERE name='%s' AND event_id='%s'", adminCategoryName, otherEventID)); got != "1" {
+		t.Fatalf("administrator category owner/count: %s", got)
+	}
+	adminTypeName := "A5-admin-type-" + unique
+	adminTypeBody, _ := json.Marshal(map[string]any{"eventId": otherEventID, "name": adminTypeName, "ticketClass": "general", "basePrice": 10, "currency": "MXN", "totalQuantity": 3, "minPerOrder": 1, "maxPerOrder": 2, "saleStartsAt": time.Now().UTC().Add(-time.Hour).Format(time.RFC3339), "isActive": true})
+	if code, _ := request(http.MethodPost, "/v1/ticket-types", buyers[4].token, string(adminTypeBody)); code != 200 {
+		t.Fatalf("administrator ticket type creation returned %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*),min(total_quantity),min(reserved_quantity),min(sold_quantity) FROM ticketing.ticket_types WHERE name='%s' AND event_id=%s", adminTypeName, otherEventInternalID)); got != "1|3|0|0" {
+		t.Fatalf("administrator type changed unexpected stock or scope: %s", got)
+	}
 	beforeParts, afterParts := strings.Split(managementBefore, "|"), strings.Split(managementCounts(), "|")
 	if len(beforeParts) != 3 || len(afterParts) != 3 {
 		t.Fatal("invalid management count snapshot")
 	}
-	for i, increment := range []int{2, 1, 1} {
+	for i, increment := range []int{2, 2, 2} {
 		before, errBefore := strconv.Atoi(beforeParts[i])
 		after, errAfter := strconv.Atoi(afterParts[i])
 		if errBefore != nil || errAfter != nil || after != before+increment {
@@ -570,6 +624,24 @@ COMMIT;`, unique, providerCode))
 	}
 	if got := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)); got != beforeStock {
 		t.Fatal("management writes changed existing inventory")
+	}
+	// An administrator may create a synthetic unlinked customer without
+	// changing users, orders, tickets or inventory. The email uniquely owns
+	// this fixture row and is removed in the guarded teardown.
+	adminCustomerEmail := "a5-admin-created-" + unique + "@example.invalid"
+	customersBefore := query("SELECT count(*) FROM crm.customers")
+	adminCustomerBody, _ := json.Marshal(map[string]string{"name": "A5 Admin Customer", "email": adminCustomerEmail})
+	if code, _ := request(http.MethodPost, "/v1/customers", buyers[4].token, string(adminCustomerBody)); code != 200 {
+		t.Fatalf("administrator customer creation returned %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT count(*),bool_and(user_id IS NULL) FROM crm.customers WHERE email='%s'", adminCustomerEmail)); got != "1|t" {
+		t.Fatalf("administrator customer ownership/count: %s", got)
+	}
+	if beforeCount, err := strconv.Atoi(customersBefore); err != nil || query("SELECT count(*) FROM crm.customers") != strconv.Itoa(beforeCount+1) {
+		t.Fatal("administrator customer write changed unexpected customer count")
+	}
+	if query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)) != beforeStock {
+		t.Fatal("administrator customer write changed financial or inventory state")
 	}
 	// Revoking organizer approval must invalidate the still-valid JWT on
 	// every equivalent management write, including its own event.
