@@ -50,24 +50,23 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	if cfg.JWTSecret == "" {
 		return nil, fmt.Errorf("JWT_SECRET_KEY is required")
 	}
+	if cfg.RedisURL == "" {
+		return nil, fmt.Errorf("REDIS_URL is required for token revocation")
+	}
 
 	grpcConn, err := gatewayGrpc.NewClientConnection(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	// Inicializar Redis (opcional, para blacklist)
-	var redisClient *cache.RedisClient
-	if cfg.RedisURL != "" {
-		var err error
-		redisClient, err = cache.NewRedisClient(cfg.RedisURL, cfg.RedisPassword, cfg.RedisDB)
-		if err != nil {
-			grpcConn.Close()
-			return nil, fmt.Errorf("connect token revocation store: %w", err)
-		} else {
-			log.Println("✅ Redis connected for token blacklist")
-		}
+	// Private routes must never accept a previously revoked token while the
+	// revocation store is absent. A later Redis failure is handled by Auth.
+	redisClient, err := cache.NewRedisClient(cfg.RedisURL, cfg.RedisPassword, cfg.RedisDB)
+	if err != nil {
+		grpcConn.Close()
+		return nil, fmt.Errorf("connect token revocation store: %w", err)
 	}
+	log.Println("✅ Redis connected for token blacklist")
 
 	mux := runtime.NewServeMux(
 		runtime.WithIncomingHeaderMatcher(

@@ -42,6 +42,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/osmidb_test?") {
 		t.Fatal("refusing to run outside the isolated A5 PostgreSQL cluster")
 	}
+	redisURL := os.Getenv("OSMI_A5_REDIS_URL")
+	if redisURL != "127.0.0.1:56379" {
+		t.Fatal("this test requires isolated loopback Redis at 127.0.0.1:56379")
+	}
 	psql, err := exec.LookPath("psql")
 	if err != nil {
 		t.Fatal("psql is required to verify the isolated database guard")
@@ -126,7 +130,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"JWT_SECRET_KEY=" + secret,
 		"TICKET_QR_ACTIVE_KEY_ID=a5",
 		"TICKET_QR_SIGNING_KEY=a5-isolated-only-0123456789abcdef0123456789abcdef",
-		"REDIS_URL=127.0.0.1:1",
+		"REDIS_URL=" + redisURL,
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
@@ -158,6 +162,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	cfg := &config.Config{
 		GRPCServerAddr: fmt.Sprintf("127.0.0.1:%d", port),
 		JWTSecret:      secret,
+		RedisURL:       redisURL,
 		GRPCTLS: transportsecurity.Config{
 			CAFile: ca.File, CertFile: clientID.CertFile,
 			KeyFile: clientID.KeyFile, ServerName: "osmi-server",
@@ -402,6 +407,41 @@ COMMIT;`, unique, providerCode))
 			}
 		})
 	}
+	// The public catalogue is readable without a session, while an
+	// unscoped type list and a private-status event list stay privileged.
+	typePublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.ticket_types WHERE id=%s", typeID))
+	catalogBefore := query(fmt.Sprintf("SELECT (SELECT e.organizer_id||'|'||e.name||'|'||e.status||'|'||e.visibility FROM ticketing.events e WHERE public_uuid='%s'),(SELECT row_to_json(tt)::text FROM ticketing.ticket_types tt WHERE public_uuid='%s'),(SELECT count(*) FROM billing.orders)", eventPublicID, typePublicID))
+	viewsBefore, err := strconv.Atoi(query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", eventPublicID)))
+	if err != nil {
+		t.Fatal("invalid synthetic event view count")
+	}
+	for _, tc := range []struct {
+		name, path, token string
+		want              int
+	}{
+		{"published event", "/v1/events/" + eventPublicID, "", 200},
+		{"published event list", "/v1/events", "", 200},
+		{"published categories", "/v1/events/" + eventPublicID + "/categories", "", 200},
+		{"public ticket type", "/v1/ticket-types/" + typePublicID, "", 200},
+		{"event ticket types", "/v1/ticket-types?event_id=" + eventPublicID, "", 200},
+		{"unscoped ticket types guest", "/v1/ticket-types", "", 401},
+		{"unscoped ticket types admin", "/v1/ticket-types", buyers[4].token, 200},
+		{"private-status event list guest", "/v1/events?status=draft", "", 403},
+	} {
+		t.Run("catalogue authority/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			if code, _ := request(http.MethodGet, tc.path, tc.token, ""); code != tc.want {
+				t.Fatalf("GET %s: status=%d want=%d", tc.path, code, tc.want)
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT e.organizer_id||'|'||e.name||'|'||e.status||'|'||e.visibility FROM ticketing.events e WHERE public_uuid='%s'),(SELECT row_to_json(tt)::text FROM ticketing.ticket_types tt WHERE public_uuid='%s'),(SELECT count(*) FROM billing.orders)", eventPublicID, typePublicID)); got != catalogBefore {
+		t.Fatal("catalogue reads changed event ownership/state, type or financial state")
+	}
+	viewsAfter, err := strconv.Atoi(query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", eventPublicID)))
+	if err != nil || viewsAfter != viewsBefore+1 {
+		t.Fatal("event detail read did not record exactly one view")
+	}
 	beforeTicket := query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID))
 	beforeEvent := query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
 	beforeStock := query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID))
@@ -431,6 +471,69 @@ COMMIT;`, unique, providerCode))
 	}
 	if query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)) != beforeTicket || query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID)) != beforeEvent || query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)) != beforeStock || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)") != beforeManagement {
 		t.Fatal("wrong HTTP methods changed persisted state")
+	}
+	// Finish the declared authentication/health and disabled-write route
+	// matrix without revoking a live test token or invoking an external service.
+	for _, tc := range []struct {
+		name, method, path, token, body string
+		want                            int
+	}{
+		{"guest grpc health", http.MethodGet, "/v1/health", "", "", 401},
+		{"admin grpc health", http.MethodGet, "/v1/health", buyers[4].token, "", 200},
+		{"guest logout", http.MethodPost, "/v1/auth/logout", "", `{}`, 401},
+		{"authenticated logout missing token", http.MethodPost, "/v1/auth/logout", buyers[4].token, `{}`, 400},
+		{"refresh missing credential", http.MethodPost, "/v1/auth/refresh", "", `{}`, 400},
+		{"refresh invalid credential", http.MethodPost, "/v1/auth/refresh", "", `{"refreshToken":"a5-invalid"}`, 401},
+		{"buyer delete user unavailable", http.MethodDelete, "/v1/users/" + buyers[0].id, buyers[0].token, "", 501},
+		{"admin delete user unavailable", http.MethodDelete, "/v1/users/" + buyers[0].id, buyers[4].token, "", 501},
+		{"buyer type patch unavailable", http.MethodPatch, "/v1/ticket-types/" + typePublicID, buyers[0].token, `{"name":"tamper"}`, 501},
+		{"admin type patch unavailable", http.MethodPatch, "/v1/ticket-types/" + typePublicID, buyers[4].token, `{"name":"tamper"}`, 501},
+	} {
+		t.Run("residual declared route/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			if code, _ := request(tc.method, tc.path, tc.token, tc.body); code != tc.want {
+				t.Fatalf("%s %s: status=%d want=%d", tc.method, tc.path, code, tc.want)
+			}
+		})
+	}
+	accessAsRefresh, _ := json.Marshal(map[string]string{"refreshToken": buyers[0].token})
+	if code, _ := request(http.MethodPost, "/v1/auth/refresh", "", string(accessAsRefresh)); code != 401 {
+		t.Fatalf("access credential reached refresh route: %d", code)
+	}
+	syntheticRefresh, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"user_id": buyers[0].id, "token_type": "refresh", "exp": time.Now().Add(time.Minute).Unix(),
+	}).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRefreshBody, _ := json.Marshal(map[string]string{"refreshToken": syntheticRefresh})
+	if code, refreshed := request(http.MethodPost, "/v1/auth/refresh", "", string(validRefreshBody)); code != 200 || refreshed["token"] == nil {
+		t.Fatalf("synthetic refresh credential was not accepted: %d", code)
+	} else if token, ok := refreshed["token"].(string); !ok || token == "" {
+		t.Fatal("refresh did not return an access credential")
+	} else if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, token, ""); code != 200 {
+		t.Fatalf("refreshed access credential could not read own profile: %d", code)
+	}
+	{
+		logoutToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"user_id": buyers[0].id, "token_type": "access", "exp": time.Now().Add(time.Minute).Unix(),
+		}).SignedString([]byte(secret))
+		if err != nil {
+			t.Fatal(err)
+		}
+		logoutBody, _ := json.Marshal(map[string]string{"token": logoutToken})
+		if code, _ := request(http.MethodPost, "/v1/auth/logout", logoutToken, string(logoutBody)); code != 200 {
+			t.Fatalf("valid isolated logout: status=%d", code)
+		}
+		if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, logoutToken, ""); code != 401 {
+			t.Fatalf("revoked token remained usable: status=%d", code)
+		}
+		if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
+			t.Fatalf("independent buyer session was revoked: status=%d", code)
+		}
+	}
+	if query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID)) != beforeTicket || query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID)) != beforeEvent || query(fmt.Sprintf("SELECT reserved_quantity,sold_quantity FROM ticketing.ticket_types WHERE id=%s", typeID)) != beforeStock || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query("SELECT (SELECT count(*) FROM ticketing.events), (SELECT count(*) FROM ticketing.categories), (SELECT count(*) FROM ticketing.ticket_types), (SELECT count(*) FROM crm.customers)") != beforeManagement {
+		t.Fatal("residual auth, health or unavailable write changed persisted state")
 	}
 	// Every request below must fail before any state transition. These are
 	// synthetic local records; no payment or real credential is involved.
