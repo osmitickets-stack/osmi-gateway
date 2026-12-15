@@ -278,7 +278,7 @@ COMMIT;`, unique, providerCode))
 	otherEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-b-%s','A5 Other',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING public_uuid", otherOrganizerID, unique))
 	otherEventInternalID := query(fmt.Sprintf("SELECT id FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", otherEventInternalID, otherStaffInternalID))
-	typeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-%s',10,'MXN',1,0,1) RETURNING id", eventID, unique))
+	typeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-%s',10,'MXN',2,0,1) RETURNING id", eventID, unique))
 	ownerCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[0].email))
 	ownerCustomerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", ownerCustomer))
 	ticketID := uuid.NewString()
@@ -407,6 +407,48 @@ COMMIT;`, unique, providerCode))
 			}
 		})
 	}
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"buyer", buyers[0].token, 403},
+		{"other buyer", buyers[1].token, 403},
+		{"event staff", buyers[2].token, 403},
+		{"organizer", buyers[3].token, 403},
+		{"administrator", buyers[4].token, 200},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		code, result := request(http.MethodGet, "/v1/customers?filter.email="+buyers[0].email, tc.token, "")
+		if code != tc.want {
+			t.Fatalf("profile email search %s: status=%d want=%d", tc.name, code, tc.want)
+		}
+		if code == 200 {
+			customers, _ := result["customers"].([]any)
+			if len(customers) != 1 {
+				t.Fatalf("admin email search returned %d profiles", len(customers))
+			}
+			profile, _ := customers[0].(map[string]any)
+			if profile["publicId"] != ownerCustomerPublicID || profile["passwordHash"] != nil || profile["qrCredential"] != nil || profile["token"] != nil {
+				t.Fatal("admin profile search returned wrong owner or sensitive credential")
+			}
+		}
+	}
+	for _, tc := range []struct{ path, token string }{
+		{"/v1/customers/" + ownerCustomerPublicID, buyers[0].token},
+		{"/v1/customers/" + ownerCustomerPublicID, buyers[4].token},
+		{"/v1/users/" + buyers[0].id, buyers[0].token},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		code, result := request(http.MethodGet, tc.path, tc.token, "")
+		if code != 200 || result["passwordHash"] != nil || result["qrCredential"] != nil || result["token"] != nil {
+			t.Fatalf("private profile field minimization failed: %s status=%d", tc.path, code)
+		}
+	}
+	if code, result := request(http.MethodGet, "/v1/customers?filter.public_id="+ownerCustomerPublicID, buyers[4].token, ""); code != 200 {
+		t.Fatalf("admin customer public-ID filter: %d", code)
+	} else if customers, _ := result["customers"].([]any); len(customers) != 1 || customers[0].(map[string]any)["publicId"] != ownerCustomerPublicID {
+		t.Fatal("admin customer public-ID filter returned unrelated profiles")
+	}
 	// The public catalogue is readable without a session, while an
 	// unscoped type list and a private-status event list stay privileged.
 	typePublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.ticket_types WHERE id=%s", typeID))
@@ -441,6 +483,59 @@ COMMIT;`, unique, providerCode))
 	viewsAfter, err := strconv.Atoi(query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", eventPublicID)))
 	if err != nil || viewsAfter != viewsBefore+1 {
 		t.Fatal("event detail read did not record exactly one view")
+	}
+	privateEventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-denied-%s','A5 Private',NOW(),NOW()+INTERVAL '2 hours','draft','private') RETURNING public_uuid", organizerID, unique))
+	privateViewsBefore := query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", privateEventID))
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"guest", "", 404},
+		{"buyer", buyers[0].token, 404},
+		{"other staff", buyers[5].token, 404},
+	} {
+		// Rejected reads must leave the counter alone.
+		time.Sleep(125 * time.Millisecond)
+		if code, _ := request(http.MethodGet, "/v1/events/"+privateEventID, tc.token, ""); code != tc.want {
+			t.Fatalf("private event read %s: status=%d want=%d", tc.name, code, tc.want)
+		}
+	}
+	if got := query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", privateEventID)); got != privateViewsBefore {
+		t.Fatal("denied private-event read changed view count")
+	}
+	if code, _ := request(http.MethodGet, "/v1/events/"+privateEventID, buyers[3].token, ""); code != 200 {
+		t.Fatalf("approved organizer could not read own private event: %d", code)
+	}
+	if code, _ := request(http.MethodGet, "/v1/events/"+privateEventID, buyers[4].token, ""); code != 200 {
+		t.Fatalf("administrator could not read private event: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT view_count FROM ticketing.events WHERE public_uuid='%s'", privateEventID)); got != "2" {
+		t.Fatalf("authorized private-event reads recorded %s views", got)
+	}
+	for _, tc := range []struct {
+		name, path, token string
+		want              int
+		seePrivate        bool
+	}{
+		{"public listing", "/v1/events", "", 200, false},
+		{"buyer organizer filter", "/v1/events?organizer_id=" + organizerPublicID, buyers[0].token, 403, false},
+		{"owner organizer filter", "/v1/events?organizer_id=" + organizerPublicID, buyers[3].token, 200, true},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		code, body := request(http.MethodGet, tc.path, tc.token, "")
+		if code != tc.want {
+			t.Fatalf("private event listing %s: status=%d want=%d", tc.name, code, tc.want)
+		}
+		if code == 200 {
+			found := false
+			for _, raw := range body["events"].([]any) {
+				event, _ := raw.(map[string]any)
+				found = found || event["publicId"] == privateEventID
+			}
+			if found != tc.seePrivate {
+				t.Fatalf("private event visibility %s: %t", tc.name, found)
+			}
+		}
 	}
 	beforeTicket := query(fmt.Sprintf("SELECT status,checked_in_at IS NULL,qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", ticketID))
 	beforeEvent := query(fmt.Sprintf("SELECT name,status FROM ticketing.events WHERE public_uuid='%s'", otherEventID))
@@ -866,7 +961,7 @@ COMMIT;`, unique, providerCode))
 	// The transfer service's atomic rotation is covered by its existing DB
 	// integration test. Here we seed only its resulting synthetic DB state to
 	// verify that the public HTTP validator and buyer view reject the old QR.
-	transferTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-transfer-%s',10,'MXN',1,0,1) RETURNING id", eventID, unique))
+	transferTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-transfer-%s',10,'MXN',2,0,1) RETURNING id", eventID, unique))
 	transferTicketID := uuid.NewString()
 	priorQR := a5SyntheticCredential(transferTicketID, false)
 	currentQR := a5SyntheticCredential(transferTicketID, true)
@@ -899,6 +994,81 @@ COMMIT;`, unique, providerCode))
 	}
 	if got := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID)); got != transferSnapshot {
 		t.Fatal("rotated QR reads or rejected old QR changed transferred ticket")
+	}
+	ownedListBefore := query(fmt.Sprintf("SELECT (SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'),(SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'),(SELECT count(*) FROM billing.orders)", ticketID, transferTicketID))
+	for _, tc := range []struct {
+		name, path, token, ticket string
+		want                      int
+	}{
+		{"former owner excludes transfer", "/v1/tickets?page=1&page_size=1", buyers[0].token, ticketID, 1},
+		{"recipient sees transfer", "/v1/tickets?page=1&page_size=1", buyers[1].token, transferTicketID, 1},
+		{"recipient next page empty", "/v1/tickets?page=2&page_size=1", buyers[1].token, "", 0},
+		{"recipient status sold", "/v1/tickets?status=sold", buyers[1].token, transferTicketID, 1},
+		{"former owner status sold empty", "/v1/tickets?status=sold", buyers[0].token, "", 0},
+		{"recipient wrong event filter", "/v1/tickets?event_id=" + otherEventID, buyers[1].token, "", 0},
+		{"recipient own event filter", "/v1/tickets?event_id=" + eventPublicID, buyers[1].token, transferTicketID, 1},
+		{"recipient cannot select former customer", "/v1/tickets?customer_id=" + ownerCustomerPublicID, buyers[1].token, transferTicketID, 1},
+	} {
+		t.Run("owned ticket collection/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, body := request(http.MethodGet, tc.path, tc.token, "")
+			tickets, _ := body["tickets"].([]any)
+			if code != 200 || len(tickets) != tc.want {
+				t.Fatalf("status=%d tickets=%d want=%d", code, len(tickets), tc.want)
+			}
+			for _, raw := range tickets {
+				ticket, _ := raw.(map[string]any)
+				if ticket["ticketId"] != tc.ticket || (ticket["qrCredential"] != nil && ticket["qrCredential"] != "") {
+					t.Fatal("owned list returned another ticket or a private QR")
+				}
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'),(SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'),(SELECT count(*) FROM billing.orders)", ticketID, transferTicketID)); got != ownedListBefore {
+		t.Fatal("ticket collection reads changed tickets or orders")
+	}
+	// A published event stays visible after one ticket type closes sales, but
+	// the closed type must not remain in the public purchase catalogue.
+	closedTypePublicID := query(fmt.Sprintf("UPDATE ticketing.ticket_types SET sale_starts_at=NOW()-INTERVAL '2 hours',sale_ends_at=NOW()-INTERVAL '1 hour' WHERE id=%s RETURNING public_uuid", transferTypeID))
+	closedSaleBefore := query(fmt.Sprintf("SELECT (SELECT row_to_json(tt)::text FROM ticketing.ticket_types tt WHERE id=%s),(SELECT count(*) FROM billing.orders)", transferTypeID))
+	for _, tc := range []struct {
+		name, path, token string
+		want              int
+	}{
+		{"published event remains visible", "/v1/events/" + eventPublicID, "", 200},
+		{"closed type hidden by ID", "/v1/ticket-types/" + closedTypePublicID, "", 404},
+		{"closed type hidden from buyer", "/v1/ticket-types/" + closedTypePublicID, buyers[0].token, 404},
+		{"manager can inspect closed type", "/v1/ticket-types/" + closedTypePublicID, buyers[3].token, 200},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		if code, _ := request(http.MethodGet, tc.path, tc.token, ""); code != tc.want {
+			t.Fatalf("closed sale %s: status=%d want=%d", tc.name, code, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		name, token string
+		wantClosed  bool
+	}{
+		{"guest", "", false},
+		{"organizer", buyers[3].token, true},
+		{"admin", buyers[4].token, true},
+	} {
+		time.Sleep(125 * time.Millisecond)
+		code, body := request(http.MethodGet, "/v1/ticket-types?event_id="+eventPublicID, tc.token, "")
+		if code != 200 {
+			t.Fatalf("ticket type list %s: %d", tc.name, code)
+		}
+		foundClosed := false
+		for _, raw := range body["ticketTypes"].([]any) {
+			tt, _ := raw.(map[string]any)
+			foundClosed = foundClosed || tt["id"] == closedTypePublicID
+		}
+		if foundClosed != tc.wantClosed {
+			t.Fatalf("closed type visibility %s: %t", tc.name, foundClosed)
+		}
+	}
+	if got := query(fmt.Sprintf("SELECT (SELECT row_to_json(tt)::text FROM ticketing.ticket_types tt WHERE id=%s),(SELECT count(*) FROM billing.orders)", transferTypeID)); got != closedSaleBefore {
+		t.Fatal("closed-sale catalogue reads changed type or orders")
 	}
 	// A synthetic guest order has no linked account. A private 256-bit proof,
 	// rather than the order or payment ID, permits its read-only confirmation.
