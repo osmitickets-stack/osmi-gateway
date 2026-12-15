@@ -3,8 +3,19 @@ package middleware
 import (
 	"log"
 	"net/http"
+	"strings"
 	"time"
 )
+
+// Log only the API family. Resource IDs, checkout references and query
+// strings must never become part of a shared access log.
+func logRoute(path string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) >= 2 && parts[0] == "v1" {
+		return "/v1/" + parts[1]
+	}
+	return "/other"
+}
 
 type responseWriter struct {
 	http.ResponseWriter
@@ -29,7 +40,7 @@ func Logging(next http.Handler) http.Handler {
 		log.Printf("[%s] %s %s %d %v",
 			requestID,
 			r.Method,
-			r.URL.Path,
+			logRoute(r.URL.Path),
 			wrapper.statusCode,
 			duration,
 		)

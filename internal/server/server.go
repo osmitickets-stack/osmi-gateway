@@ -47,6 +47,10 @@ var publicRoutes = []middleware.PublicRoute{
 }
 
 func NewServer(cfg *config.Config) (*Server, error) {
+	trustedProxies, err := middleware.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.JWTSecret == "" {
 		return nil, fmt.Errorf("JWT_SECRET_KEY is required")
 	}
@@ -96,7 +100,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	handler = middleware.Recovery(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Logging(handler)
-	handler = middleware.RateLimit(handler)
+	handler = middleware.RateLimitWithTrustedProxies(handler, trustedProxies)
 	handler = middleware.TicketTransferGate(handler, cfg.TicketTransfersEnabled)
 	handler = middleware.AuthWithPublicRoutes(handler, publicRoutes, cfg.JWTSecret, redisClient)
 	handler = middleware.PrivateNoStore(handler)

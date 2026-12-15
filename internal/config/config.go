@@ -23,6 +23,7 @@ type Config struct {
 	RedisDB                int
 	CORSOrigins            []string
 	TicketTransfersEnabled bool
+	TrustedProxyCIDRs      string
 }
 
 func Load() *Config {
@@ -45,6 +46,7 @@ func Load() *Config {
 		RedisDB:                getEnvAsInt("REDIS_DB", 0),
 		CORSOrigins:            getEnvAsSlice("CORS_ORIGINS", []string{"http://localhost:3000", "https://www.myosmi.com", "https://myosmi.com"}),
 		TicketTransfersEnabled: getEnv("ENABLE_TICKET_TRANSFERS", "false") == "true",
+		TrustedProxyCIDRs:      getEnv("TRUSTED_PROXY_CIDRS", ""),
 	}
 }
 
