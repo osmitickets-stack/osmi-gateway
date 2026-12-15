@@ -1171,7 +1171,38 @@ COMMIT;`, unique, providerCode))
 	if got := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", historicalOrderID)); got != historicalSnapshot {
 		t.Fatal("historical confirmation changed order")
 	}
-	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id IN (%s,%s)", guestOrderID, historicalOrderID)); got != "2" {
+	// A pending pre-proof order remains visible to its linked owner during
+	// cutover, but IDs alone cannot grant it to a guest or another buyer.
+	historicalPendingID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_id,customer_email,customer_name,subtotal,total_amount,currency,status,payment_status) VALUES (%s,'a5-historical-%s@example.invalid','A5 Historical Pending',10,10,'MXN','pending','pending') RETURNING id", ownerCustomer, unique))
+	historicalPendingPublicID := query(fmt.Sprintf("SELECT public_uuid FROM billing.orders WHERE id=%s", historicalPendingID))
+	query(fmt.Sprintf("INSERT INTO billing.order_items(order_id,ticket_type_id,quantity,unit_price,total_price,base_price) VALUES (%s,%s,1,10,10,10) RETURNING id", historicalPendingID, typeID))
+	historicalPendingIntentID := "pi_a5_historical_pending_" + strings.ReplaceAll(unique, "-", "")
+	query(fmt.Sprintf("INSERT INTO billing.payments(order_id,provider_id,provider_transaction_id,amount,currency,status,payment_method) VALUES (%s,%s,'%s',10,'MXN','processing','card') RETURNING id", historicalPendingID, providerID, historicalPendingIntentID))
+	pendingSnapshot := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", historicalPendingID))
+	pendingBody, _ := json.Marshal(map[string]string{"paymentIntentId": historicalPendingIntentID})
+	for _, tc := range []struct {
+		name, token string
+		want        int
+	}{
+		{"linked owner", buyers[0].token, 200},
+		{"different buyer", buyers[1].token, 404},
+		{"guest with IDs only", "", 401},
+	} {
+		t.Run("historical pending confirmation/"+tc.name, func(t *testing.T) {
+			time.Sleep(125 * time.Millisecond)
+			code, response := request(http.MethodPost, "/v1/orders/"+historicalPendingPublicID+"/confirmation", tc.token, string(pendingBody))
+			if code != tc.want || (code == 200 && (response["orderStatus"] != "pending" || response["paymentStatus"] != "pending")) {
+				t.Fatalf("historical pending confirmation status=%d want=%d", code, tc.want)
+			}
+			if code != 200 && (response["customerEmail"] != nil || response["items"] != nil) {
+				t.Fatal("historical pending confirmation disclosed private data")
+			}
+		})
+	}
+	if got := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", historicalPendingID)); got != pendingSnapshot {
+		t.Fatal("historical pending confirmation changed order")
+	}
+	if got := query(fmt.Sprintf("SELECT count(*) FROM billing.payments WHERE order_id IN (%s,%s,%s)", guestOrderID, historicalOrderID, historicalPendingID)); got != "3" {
 		t.Fatal("denied intent or confirmation changed payments")
 	}
 	// Revoking a local event assignment must take effect even when its JWT is
