@@ -270,6 +270,15 @@ COMMIT;`, unique, providerCode))
 	query(fmt.Sprintf("UPDATE auth.users SET is_staff=true,is_superuser=true WHERE email='%s' RETURNING id", buyers[4].email))
 	organizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email,user_id,approval_status,is_verified,verification_status) VALUES ('A5 Synthetic','a5-%s','a5@example.invalid',%s,'approved',true,'verified') RETURNING id", unique, organizerInternalID))
 	organizerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.organizers WHERE id=%s", organizerID))
+	if code, _ := request(http.MethodGet, "/v1/organizers/me", "", ""); code != 401 {
+		t.Fatalf("anonymous organizer profile: %d", code)
+	}
+	if code, data := request(http.MethodGet, "/v1/organizers/me", buyers[0].token, ""); code != 200 || len(data["organizers"].([]any)) != 0 {
+		t.Fatalf("buyer saw organizer profile: status=%d", code)
+	}
+	if code, data := request(http.MethodGet, "/v1/organizers/me", buyers[3].token, ""); code != 200 || len(data["organizers"].([]any)) != 1 || data["organizers"].([]any)[0].(map[string]any)["publicUuid"] != organizerPublicID {
+		t.Fatalf("approved owner cannot read own organizer profile: status=%d", code)
+	}
 	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING id", organizerID, unique))
 	eventPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE id=%s", eventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", eventID, staffInternalID))
@@ -846,6 +855,9 @@ COMMIT;`, unique, providerCode))
 	blockedEventBody, _ := json.Marshal(map[string]any{"name": "a5-denied-" + unique, "organizerId": organizerPublicID, "startDate": start, "endDate": end, "timezone": "UTC", "visibility": "private"})
 	for _, approval := range []string{"pending", "rejected"} {
 		query(fmt.Sprintf("UPDATE ticketing.organizers SET approval_status='%s' WHERE id=%s RETURNING id", approval, organizerID))
+		if code, data := request(http.MethodGet, "/v1/organizers/me", buyers[3].token, ""); code != 200 || len(data["organizers"].([]any)) != 0 {
+			t.Fatalf("%s organizer retained profile access: status=%d", approval, code)
+		}
 		deniedManagement := managementCounts()
 		deniedEvent := query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID))
 		deniedFinancial := query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)")
