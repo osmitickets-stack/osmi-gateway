@@ -981,6 +981,25 @@ COMMIT;`, unique, providerCode))
 	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-transfer-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", transferTicketID, transferTypeID, eventID, ownerCustomer, unique, priorQR))
 	query(fmt.Sprintf("UPDATE ticketing.tickets SET customer_id=%s,qr_code_data='%s',transferred_from=%s,transferred_at=NOW() WHERE public_uuid='%s' RETURNING id", recipientCustomer, currentQR, ownerCustomer, transferTicketID))
 	transferSnapshot := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID))
+	// The organizer panel consumes the actual protobuf JSON contract. A checked-in
+	// and a transferred sold ticket are both valid; no financial estimate is sent.
+	if code, body := request(http.MethodGet, "/v1/events?organizer_id="+organizerPublicID, buyers[3].token, ""); code != 200 {
+		t.Fatalf("organizer event panel list: %d", code)
+	} else {
+		found := false
+		for _, raw := range body["events"].([]any) {
+			event, _ := raw.(map[string]any)
+			if event["publicId"] == eventPublicID {
+				found = true
+				if event["status"] != "published" || event["ticketsSold"] != float64(2) || event["revenue"] != nil {
+					t.Fatalf("organizer event panel contract: status=%v tickets=%v", event["status"], event["ticketsSold"])
+				}
+			}
+		}
+		if !found {
+			t.Fatal("organizer event missing from own panel")
+		}
+	}
 	for _, tc := range []struct {
 		name, method, path, token, credential string
 		want                                  int
