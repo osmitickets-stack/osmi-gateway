@@ -10,6 +10,7 @@ var privateAPIPaths = []string{
 	"/v1/orders", "/v1/payments", "/v1/check-in", "/v1/checkout-attempts",
 	"/v1/organizers/me",
 	"/v1/refund-requests",
+	"/v1/refund-eligible-tickets",
 }
 
 // PrivateNoStore prevents browsers and intermediaries from retaining customer,
