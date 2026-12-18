@@ -19,6 +19,7 @@ func TestPrivateNoStoreDoesNotCacheQRAndKeepsCatalogPolicy(t *testing.T) {
 		{"/v1/checkout-attempts/release-check", true},
 		{"/v1/users/user-id", true},
 		{"/v1/organizers/me", true},
+		{"/v1/refund-requests/folio-1/status", true},
 		{"/v1/events/public-event", false},
 		{"/v1/tickets-extra", false},
 	} {
