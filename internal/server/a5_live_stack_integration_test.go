@@ -60,13 +60,14 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|18|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|22|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
 		t.Fatal("this test requires a Server binary compiled with -tags=a5_isolated_stripe")
 	}
 	var fakeIntentCreates atomic.Int32
+	var fakeRefundCreates atomic.Int32
 	fakeStripe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
@@ -80,6 +81,22 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_a5_isolated" {
 			_, _ = io.WriteString(w, `{"id":"pi_a5_isolated","client_secret":"pi_a5_isolated_secret_test","amount":1000,"currency":"mxn","status":"requires_payment_method"}`)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/refunds" {
+			if err := r.ParseForm(); err != nil || r.Header.Get("Idempotency-Key") == "" ||
+				r.PostForm.Get("payment_intent") != "pi_a5_isolated" ||
+				r.PostForm.Get("amount") != "1000" ||
+				r.PostForm.Get("metadata[osmi_refund_request]") == "" {
+				http.Error(w, "invalid isolated refund request", http.StatusBadRequest)
+				return
+			}
+			fakeRefundCreates.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "re_a5_isolated", "payment_intent": "pi_a5_isolated",
+				"amount": 1000, "currency": "mxn", "status": "succeeded",
+				"metadata": map[string]string{"osmi_refund_request": r.PostForm.Get("metadata[osmi_refund_request]")},
+			})
 			return
 		}
 		http.Error(w, "unexpected fake Stripe operation", http.StatusBadRequest)
@@ -133,6 +150,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"REDIS_URL=" + redisURL,
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
+		"OSMI_TICKET_REFUNDS_ENABLED=true",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
 		"HTTP_PROXY=http://127.0.0.1:1",
 		"HTTPS_PROXY=http://127.0.0.1:1",
@@ -210,6 +228,30 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Ticket codes can be normalized by the database. The unique synthetic
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
+DELETE FROM billing.refund_request_audit WHERE request_id IN
+  (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_ticket_holds WHERE request_id IN
+  (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_ticket_claims WHERE request_id IN
+  (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_request_tickets WHERE request_id IN
+  (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_ticket_allocations WHERE refund_id IN
+  (SELECT r.id FROM billing.refunds r JOIN billing.payments p ON p.id=r.payment_id
+   JOIN billing.orders o ON o.id=p.order_id WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refunds WHERE payment_id IN
+  (SELECT p.id FROM billing.payments p JOIN billing.orders o ON o.id=p.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_requests WHERE order_id IN
+  (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.ticket_price_snapshots WHERE order_id IN
+  (SELECT id FROM billing.orders WHERE customer_email IN
+    ('a5-guest-%[1]s@example.invalid','a5-historical-%[1]s@example.invalid',
+     'a5-checkout-%[1]s@example.invalid','a5-0-%[1]s@example.invalid'));
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-guest-%[1]s@example.invalid');
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-historical-%[1]s@example.invalid');
 DELETE FROM billing.payments WHERE order_id IN (SELECT id FROM billing.orders WHERE customer_email='a5-checkout-%[1]s@example.invalid');
@@ -1439,6 +1481,80 @@ COMMIT;`, unique, providerCode))
 	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(releaseBody)); code != 200 || state["safeToStartNew"] != true || len(state) != 1 {
 		t.Fatalf("paid checkout did not release limited browser marker: status=%d fields=%d", code, len(state))
 	}
+	// The refund routes exercise the same synthetic paid guest purchase through
+	// HTTP, Gateway, mTLS, Server and PostgreSQL. No real provider is reachable.
+	refundTicketID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.tickets WHERE order_id=(SELECT id FROM billing.orders WHERE public_uuid='%s')", firstOrderID))
+	privateList, _ := json.Marshal(map[string]any{"orderId": firstOrderID, "checkoutProof": checkoutProof, "page": 1, "pageSize": 20})
+	listWithoutProof, _ := json.Marshal(map[string]any{"orderId": firstOrderID, "page": 1, "pageSize": 20})
+	if code, data := request(http.MethodPost, "/v1/refund-eligible-tickets", "", string(listWithoutProof)); code == 200 || data["tickets"] != nil {
+		t.Fatalf("guest refund list accepted an order ID without private proof: %d", code)
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-eligible-tickets", "", string(privateList)); code != 200 {
+		t.Fatalf("verified guest cannot list refundable ticket: %d", code)
+	} else if items, ok := data["tickets"].([]any); !ok || len(items) != 1 || items[0].(map[string]any)["ticketId"] != refundTicketID || items[0].(map[string]any)["paidMinor"] != "1000" {
+		t.Fatal("refund list leaked or misstated the synthetic ticket")
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-eligible-tickets", buyers[0].token, `{"page":1,"pageSize":20}`); code != 200 {
+		t.Fatalf("authenticated buyer list was not scoped to its own purchases: %d", code)
+	} else if items, _ := data["tickets"].([]any); len(items) != 0 {
+		t.Fatal("authenticated buyer list contained another guest's ticket")
+	}
+	refundBody, _ := json.Marshal(map[string]any{"orderId": firstOrderID, "checkoutProof": checkoutProof,
+		"ticketIds": []string{refundTicketID}, "reasonCode": "voluntary"})
+	if code, _ := request(http.MethodPost, "/v1/refund-requests", buyers[1].token,
+		fmt.Sprintf(`{"orderId":%q,"ticketIds":[%q],"reasonCode":"voluntary"}`, firstOrderID, refundTicketID)); code == 200 {
+		t.Fatal("other buyer submitted a refund using public IDs alone")
+	}
+	code, submitted := request(http.MethodPost, "/v1/refund-requests", "", string(refundBody))
+	folio, _ := submitted["folio"].(string)
+	if code != 200 || folio == "" || submitted["status"] != "requested" || submitted["requestedMinor"] != "1000" {
+		t.Fatalf("verified guest refund request failed: status=%d", code)
+	}
+	privateStatus, _ := json.Marshal(map[string]string{"checkoutProof": checkoutProof})
+	if code, data := request(http.MethodPost, "/v1/refund-requests/"+folio+"/status", "", "{}"); code == 200 || data["tickets"] != nil {
+		t.Fatal("public refund folio revealed a private request")
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-requests/"+folio+"/status", "", string(privateStatus)); code != 200 || data["status"] != "requested" {
+		t.Fatalf("verified guest cannot inspect refund status: %d", code)
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/reject", buyers[2].token, `{"explanation":"Synthetic denial"}`); code == 200 {
+		t.Fatal("event staff rejected a financial request")
+	}
+	if code, rejected := request(http.MethodPost, "/v1/refund-requests/"+folio+"/reject", buyers[4].token, `{"explanation":"Synthetic denial"}`); code != 200 || rejected["status"] != "rejected" {
+		t.Fatalf("administrator could not reject a synthetic request: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT status,(SELECT count(*) FROM billing.refund_ticket_holds h JOIN ticketing.tickets t ON t.id=h.ticket_id WHERE t.public_uuid='%s') FROM ticketing.tickets WHERE public_uuid='%s'", refundTicketID, refundTicketID)); got != "sold|0" {
+		t.Fatalf("rejected request changed QR or created hold: %s", got)
+	}
+	code, submitted = request(http.MethodPost, "/v1/refund-requests", "", string(refundBody))
+	newFolio, _ := submitted["folio"].(string)
+	if code != 200 || newFolio == "" || newFolio == folio || submitted["status"] != "requested" {
+		t.Fatalf("guest could not submit a new request after rejection: %d", code)
+	}
+	folio = newFolio
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/approve", buyers[2].token, `{"economicResponsibility":"osmi"}`); code == 200 {
+		t.Fatal("event staff approved a financial refund")
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/approve", buyers[3].token, `{"economicResponsibility":"osmi"}`); code == 200 {
+		t.Fatal("organizer approved a financial refund")
+	}
+	if code, approved := request(http.MethodPost, "/v1/refund-requests/"+folio+"/approve", buyers[4].token, `{"economicResponsibility":"osmi"}`); code != 200 || approved["status"] != "approved" {
+		t.Fatalf("active administrator could not approve synthetic refund: %d", code)
+	}
+	if got := query(fmt.Sprintf("SELECT status,(SELECT count(*) FROM billing.refund_ticket_holds h JOIN ticketing.tickets t ON t.id=h.ticket_id WHERE t.public_uuid='%s') FROM ticketing.tickets WHERE public_uuid='%s'", refundTicketID, refundTicketID)); got != "sold|0" {
+		t.Fatalf("approval blocked QR prematurely: %s", got)
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[0].token, "{}"); code == 200 || fakeRefundCreates.Load() != 0 {
+		t.Fatal("buyer reached the refund provider")
+	}
+	if code, processed := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[4].token, "{}"); code != 200 || processed["status"] != "succeeded" || fakeRefundCreates.Load() != 1 {
+		t.Fatalf("admin refund through fake provider failed: status=%d providerCalls=%d", code, fakeRefundCreates.Load())
+	}
+	if got := query(fmt.Sprintf(`SELECT t.status,(SELECT count(*) FROM billing.refunds r JOIN billing.payments p ON p.id=r.payment_id WHERE p.order_id=t.order_id AND r.status='succeeded'),
+		(SELECT count(*) FROM billing.refund_request_audit a JOIN billing.refund_requests rr ON rr.id=a.request_id WHERE rr.public_uuid='%s' AND a.to_status='succeeded')
+		FROM ticketing.tickets t WHERE t.public_uuid='%s'`, folio, refundTicketID)); got != "refunded|1|1" {
+		t.Fatalf("provider success was not reconciled selectively: %s", got)
+	}
 	query(fmt.Sprintf(`UPDATE billing.orders SET metadata=jsonb_set(metadata,'{checkout_proof_expires_at}','"2020-01-01T00:00:00Z"'::jsonb) WHERE public_uuid='%s' RETURNING id`, firstOrderID))
 	if code, private := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 404 || private["customerEmail"] != nil || private["items"] != nil {
 		t.Fatalf("expired guest proof exposed checkout: %d", code)
@@ -1545,6 +1661,75 @@ COMMIT;`, unique, providerCode))
 		if managementCounts() != beforeManagement || query("SELECT (SELECT count(*) FROM billing.orders), (SELECT count(*) FROM billing.payments), (SELECT count(*) FROM billing.order_items)") != beforeFinancial || query(fmt.Sprintf("SELECT row_to_json(e)::text FROM ticketing.events e WHERE public_uuid='%s'", eventPublicID)) != beforeEvent || query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID)) != beforeCustomer {
 			t.Fatalf("inactive actor %d changed persisted state", actor.index)
 		}
+	}
+	for _, path := range []string{"/v1/refund-eligible-tickets", "/v1/refund-requests", "/v1/refund-requests/" + folio + "/process"} {
+		if code, _ := request(http.MethodGet, path, buyers[4].token, ""); code == 200 {
+			t.Fatalf("undeclared GET refund method was exposed: %s", path)
+		}
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/status", buyers[4].token, "{}"); code != 404 {
+		t.Fatalf("inactive administrator could inspect a refund: %d", code)
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[4].token, "{}"); code == 200 || fakeRefundCreates.Load() != 1 {
+		t.Fatalf("inactive administrator reached the refund provider: status=%d", code)
+	}
+	// Start a second isolated Server with the feature flag absent. A public
+	// route must remain unavailable even if Gateway knows the protobuf path.
+	disabledListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledPort := disabledListener.Addr().(*net.TCPAddr).Port
+	disabledListener.Close()
+	disabledCtx, cancelDisabled := context.WithCancel(context.Background())
+	disabledCmd := exec.CommandContext(disabledCtx, serverBinary)
+	disabledCmd.Dir = isolatedHome
+	for _, item := range cmd.Env {
+		if !strings.HasPrefix(item, "GRPC_PORT=") && !strings.HasPrefix(item, "OSMI_TICKET_REFUNDS_ENABLED=") {
+			disabledCmd.Env = append(disabledCmd.Env, item)
+		}
+	}
+	disabledCmd.Env = append(disabledCmd.Env, "GRPC_PORT="+strconv.Itoa(disabledPort))
+	var disabledLog bytes.Buffer
+	disabledCmd.Stdout, disabledCmd.Stderr = &disabledLog, &disabledLog
+	if err := disabledCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancelDisabled(); _ = disabledCmd.Wait() })
+	ready := false
+	for until := time.Now().Add(15 * time.Second); time.Now().Before(until); {
+		conn, dialErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", disabledPort), 200*time.Millisecond)
+		if dialErr == nil {
+			conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("feature-disabled isolated Server did not start")
+	}
+	disabledConfig := *cfg
+	disabledConfig.GRPCServerAddr = fmt.Sprintf("127.0.0.1:%d", disabledPort)
+	disabledGateway, err := NewServer(&disabledConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disabledGateway.Stop(context.Background()) })
+	disabledHTTP := httptest.NewServer(disabledGateway.httpServer.Handler)
+	t.Cleanup(disabledHTTP.Close)
+	disabledRequest, err := http.NewRequest(http.MethodPost, disabledHTTP.URL+"/v1/refund-eligible-tickets", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledRequest.Header.Set("Content-Type", "application/json")
+	disabledResponse, err := httpClient.Do(disabledRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledResponse.Body.Close()
+	if disabledResponse.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("refund route with feature flag absent: status=%d, want 503", disabledResponse.StatusCode)
 	}
 	t.Log("A5 live-stack registration, ticket QR, read-only access, A/B, forged claims and inactive user: PASS")
 }
