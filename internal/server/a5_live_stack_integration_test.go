@@ -1510,6 +1510,17 @@ COMMIT;`, unique, providerCode))
 	if code != 200 || folio == "" || submitted["status"] != "requested" || submitted["requestedMinor"] != "1000" {
 		t.Fatalf("verified guest refund request failed: status=%d", code)
 	}
+	if code, data := request(http.MethodPost, "/v1/refund-requests/queue", "", `{"page":1,"pageSize":20}`); code == 200 || data["requests"] != nil {
+		t.Fatal("anonymous caller reached the refund administration queue")
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-requests/queue", buyers[2].token, `{"page":1,"pageSize":20}`); code == 200 || data["requests"] != nil {
+		t.Fatal("event staff reached the refund administration queue")
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-requests/queue", buyers[4].token, `{"page":1,"pageSize":20}`); code != 200 {
+		t.Fatalf("active administrator cannot inspect refund queue: %d", code)
+	} else if items, ok := data["requests"].([]any); !ok || len(items) < 1 || items[0].(map[string]any)["folio"] != folio {
+		t.Fatal("refund queue omitted the synthetic request")
+	}
 	privateStatus, _ := json.Marshal(map[string]string{"checkoutProof": checkoutProof})
 	if code, data := request(http.MethodPost, "/v1/refund-requests/"+folio+"/status", "", "{}"); code == 200 || data["tickets"] != nil {
 		t.Fatal("public refund folio revealed a private request")
