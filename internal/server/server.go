@@ -45,6 +45,8 @@ var publicRoutes = []middleware.PublicRoute{
 	{Method: http.MethodPost, Path: "/v1/refund-requests"},
 	{Method: http.MethodPost, Path: "/v1/refund-eligible-tickets"},
 	{Method: http.MethodPost, Path: "/v1/refund-requests/{folio}/status"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests/guest-access/start"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests/guest-access/verify"},
 	{Method: http.MethodPost, Path: "/v1/webhooks/stripe", DedicatedAuth: true},
 	{Method: http.MethodPost, Path: "/v1/users"},
 }
