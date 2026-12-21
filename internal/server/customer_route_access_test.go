@@ -87,6 +87,7 @@ func TestOnlyRequiredGuestOperationsArePublic(t *testing.T) {
 		{http.MethodPost, "/v1/refund-requests/folio-1/process", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/refund-requests/queue", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/refund-requests/external/resolve", http.StatusUnauthorized},
+		{http.MethodPost, "/v1/refund-requests/folio-1/resolve", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/payments", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/users", http.StatusNoContent},
 		{http.MethodGet, "/v1/users", http.StatusUnauthorized},
