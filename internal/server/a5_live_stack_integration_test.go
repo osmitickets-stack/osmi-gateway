@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -60,7 +61,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|22|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|24|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
@@ -123,6 +124,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, serverBinary)
 	isolatedHome := t.TempDir()
+	challengeCapture := filepath.Join(isolatedHome, "synthetic-refund-challenge")
 	cmd.Dir = isolatedHome // Never load a repository or production .env file.
 	// Do not inherit AWS, Stripe or other credentials from the developer's
 	// machine. The child needs only a minimal Windows runtime and synthetic data.
@@ -152,6 +154,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_TICKET_REFUNDS_ENABLED=true",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
+		"OSMI_A5_CHALLENGE_CAPTURE=" + challengeCapture,
 		"HTTP_PROXY=http://127.0.0.1:1",
 		"HTTPS_PROXY=http://127.0.0.1:1",
 		"NO_PROXY=127.0.0.1,localhost",
@@ -196,6 +199,9 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	httpClient := &http.Client{Timeout: 5 * time.Second}
 	request := func(method, path, token, body string) (int, map[string]any) {
 		t.Helper()
+		// Keep the real 10 rps / 20 burst limiter enabled. The large role matrix
+		// shares one loopback IP, so pace only the synthetic test client.
+		time.Sleep(110 * time.Millisecond)
 		req, err := http.NewRequest(method, httpServer.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
@@ -228,6 +234,12 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Ticket codes can be normalized by the database. The unique synthetic
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
+DELETE FROM billing.refund_review_cases WHERE request_id IN
+  (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
+   WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
+DELETE FROM billing.refund_review_cases WHERE refund_id IN
+  (SELECT r.id FROM billing.refunds r JOIN billing.payments p ON p.id=r.payment_id
+   JOIN billing.orders o ON o.id=p.order_id WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
 DELETE FROM billing.refund_request_audit WHERE request_id IN
   (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
    WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
@@ -1569,6 +1581,38 @@ COMMIT;`, unique, providerCode))
 	query(fmt.Sprintf(`UPDATE billing.orders SET metadata=jsonb_set(metadata,'{checkout_proof_expires_at}','"2020-01-01T00:00:00Z"'::jsonb) WHERE public_uuid='%s' RETURNING id`, firstOrderID))
 	if code, private := request(http.MethodPost, "/v1/orders/"+firstOrderID+"/confirmation", "", string(confirmationBody)); code != 404 || private["customerEmail"] != nil || private["items"] != nil {
 		t.Fatalf("expired guest proof exposed checkout: %d", code)
+	}
+	guestStartWrong, _ := json.Marshal(map[string]string{"folio": folio, "email": "other@example.invalid"})
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/guest-access/start", "", string(guestStartWrong)); code != 200 {
+		t.Fatalf("unknown guest address revealed an account state: %d", code)
+	}
+	if _, err := os.Stat(challengeCapture); !os.IsNotExist(err) {
+		t.Fatal("wrong guest address produced a challenge")
+	}
+	guestStart, _ := json.Marshal(map[string]string{"folio": folio, "email": checkoutEmail})
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/guest-access/start", "", string(guestStart)); code != 200 {
+		t.Fatalf("original guest channel could not start recovery: %d", code)
+	}
+	challenge, err := os.ReadFile(challengeCapture)
+	if err != nil || len(challenge) < 30 {
+		t.Fatalf("isolated challenge was not captured: %v", err)
+	}
+	wrongCode, _ := json.Marshal(map[string]string{"folio": folio, "code": "invalid-synthetic-code"})
+	if code, data := request(http.MethodPost, "/v1/refund-requests/guest-access/verify", "", string(wrongCode)); code == 200 || data["accessToken"] != nil {
+		t.Fatal("wrong guest code produced private access")
+	}
+	validCode, _ := json.Marshal(map[string]string{"folio": folio, "code": string(challenge)})
+	code, access := request(http.MethodPost, "/v1/refund-requests/guest-access/verify", "", string(validCode))
+	accessToken, _ := access["accessToken"].(string)
+	if code != 200 || accessToken == "" {
+		t.Fatalf("valid synthetic guest code failed: %d", code)
+	}
+	if code, data := request(http.MethodPost, "/v1/refund-requests/guest-access/verify", "", string(validCode)); code == 200 || data["accessToken"] != nil {
+		t.Fatal("used guest code granted a second token")
+	}
+	scopedStatus, _ := json.Marshal(map[string]string{"guestAccessToken": accessToken})
+	if code, data := request(http.MethodPost, "/v1/refund-requests/"+folio+"/status", "", string(scopedStatus)); code != 200 || data["status"] != "succeeded" {
+		t.Fatalf("expired-proof guest could not recover only their refund: %d", code)
 	}
 	registeredProofBytes := make([]byte, 32)
 	if _, err := rand.Read(registeredProofBytes); err != nil {
