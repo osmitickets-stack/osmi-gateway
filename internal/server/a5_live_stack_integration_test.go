@@ -61,7 +61,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|24|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|26|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
@@ -69,6 +69,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	}
 	var fakeIntentCreates atomic.Int32
 	var fakeRefundCreates atomic.Int32
+	var fakeRefundStatus atomic.Value
+	fakeRefundStatus.Store("pending")
+	var fakeRefundFolio atomic.Value
+	fakeRefundFolio.Store("")
 	fakeStripe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
@@ -93,10 +97,27 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 				return
 			}
 			fakeRefundCreates.Add(1)
+			fakeRefundFolio.Store(r.PostForm.Get("metadata[osmi_refund_request]"))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "re_a5_isolated", "payment_intent": "pi_a5_isolated",
-				"amount": 1000, "currency": "mxn", "status": "succeeded",
+				"amount": 1000, "currency": "mxn", "status": fakeRefundStatus.Load().(string),
 				"metadata": map[string]string{"osmi_refund_request": r.PostForm.Get("metadata[osmi_refund_request]")},
+			})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/refunds" && r.URL.Query().Get("payment_intent") == "pi_a5_isolated" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "has_more": false, "data": []map[string]any{{
+				"id": "re_a5_isolated", "payment_intent": "pi_a5_isolated", "amount": 1000,
+				"currency": "mxn", "status": fakeRefundStatus.Load().(string),
+				"metadata": map[string]string{"osmi_refund_request": fakeRefundFolio.Load().(string)},
+			}}})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/refunds/re_a5_isolated" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": "re_a5_isolated", "payment_intent": "pi_a5_isolated", "amount": 1000,
+				"currency": "mxn", "status": fakeRefundStatus.Load().(string),
+				"metadata": map[string]string{"osmi_refund_request": fakeRefundFolio.Load().(string)},
 			})
 			return
 		}
@@ -234,6 +255,9 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Ticket codes can be normalized by the database. The unique synthetic
 		// ticket type is the stable fixture owner; remove its tickets first.
 		query(fmt.Sprintf(`BEGIN;
+DELETE FROM billing.refund_review_assignments WHERE case_id IN
+  (SELECT c.id FROM billing.refund_review_cases c JOIN billing.refunds r ON r.id=c.refund_id
+   JOIN billing.orders o ON o.id=r.order_id WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
 DELETE FROM billing.refund_review_cases WHERE request_id IN
   (SELECT r.id FROM billing.refund_requests r JOIN billing.orders o ON o.id=r.order_id
    WHERE o.customer_email='a5-checkout-%[1]s@example.invalid');
@@ -1493,6 +1517,40 @@ COMMIT;`, unique, providerCode))
 	if code, state := request(http.MethodPost, "/v1/checkout-attempts/release-check", "", string(releaseBody)); code != 200 || state["safeToStartNew"] != true || len(state) != 1 {
 		t.Fatalf("paid checkout did not release limited browser marker: status=%d fields=%d", code, len(state))
 	}
+	// Assignment is an administrative operation on an external exception, not
+	// a ticket allocation or a provider refund. Keep it separate from the paid
+	// guest's linked request below so the fixture cannot alter that workflow.
+	claimProviderID := "re_a5_claim_" + strings.ReplaceAll(unique, "-", "")
+	claimRefundID := query(fmt.Sprintf(`INSERT INTO billing.refunds
+		(payment_id,order_id,refund_amount,currency,status,provider_refund_id,reconciliation_status)
+		SELECT p.id,p.order_id,0.01,'MXN','pending','%s','review_required'
+		FROM billing.payments p JOIN billing.orders o ON o.id=p.order_id
+		WHERE o.public_uuid='%s' RETURNING id`, claimProviderID, firstOrderID))
+	if claimRefundID == "" {
+		t.Fatal("synthetic external review case was not created")
+	}
+	claimBody, _ := json.Marshal(map[string]string{"providerRefundId": claimProviderID, "reason": "Synthetic administrator took responsibility"})
+	for _, denied := range []string{"", buyers[2].token, buyers[3].token} {
+		if code, _ := request(http.MethodPost, "/v1/refund-requests/external/claim", denied, string(claimBody)); code == 200 {
+			t.Fatalf("unauthorized actor claimed external review: %d", code)
+		}
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/external/claim", buyers[4].token, string(claimBody)); code != 200 {
+		t.Fatalf("active administrator could not claim external review: %d", code)
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/external/claim", buyers[4].token, string(claimBody)); code != 200 {
+		t.Fatalf("idempotent individual claim failed: %d", code)
+	}
+	if got := query(fmt.Sprintf(`SELECT count(*),count(DISTINCT c.owner_user_id)
+		FROM billing.refund_review_assignments a JOIN billing.refund_review_cases c ON c.id=a.case_id
+		WHERE c.refund_id=%s`, claimRefundID)); got != "1|1" {
+		t.Fatalf("individual claim was not unique and audited: %s", got)
+	}
+	query(fmt.Sprintf(`BEGIN;
+		DELETE FROM billing.refund_review_assignments WHERE case_id IN (SELECT id FROM billing.refund_review_cases WHERE refund_id=%[1]s);
+		DELETE FROM billing.refund_review_cases WHERE refund_id=%[1]s;
+		DELETE FROM billing.refunds WHERE id=%[1]s;
+		COMMIT;`, claimRefundID))
 	// The refund routes exercise the same synthetic paid guest purchase through
 	// HTTP, Gateway, mTLS, Server and PostgreSQL. No real provider is reachable.
 	refundTicketID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.tickets WHERE order_id=(SELECT id FROM billing.orders WHERE public_uuid='%s')", firstOrderID))
@@ -1570,8 +1628,29 @@ COMMIT;`, unique, providerCode))
 	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[0].token, "{}"); code == 200 || fakeRefundCreates.Load() != 0 {
 		t.Fatal("buyer reached the refund provider")
 	}
-	if code, processed := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[4].token, "{}"); code != 200 || processed["status"] != "succeeded" || fakeRefundCreates.Load() != 1 {
+	if code, processed := request(http.MethodPost, "/v1/refund-requests/"+folio+"/process", buyers[4].token, "{}"); code != 200 || processed["status"] != "processing" || fakeRefundCreates.Load() != 1 {
 		t.Fatalf("admin refund through fake provider failed: status=%d providerCalls=%d", code, fakeRefundCreates.Load())
+	}
+	if got := query(fmt.Sprintf(`SELECT t.status,(SELECT count(*) FROM billing.refund_ticket_holds h WHERE h.ticket_id=t.id)
+		FROM ticketing.tickets t WHERE t.public_uuid='%s'`, refundTicketID)); got != "sold|1" {
+		t.Fatalf("pending provider result released selected QR: %s", got)
+	}
+	resolutionBody := `{"explanation":"Synthetic provider read and confirmed settlement"}`
+	for _, denied := range []string{"", buyers[2].token, buyers[3].token} {
+		if code, data := request(http.MethodPost, "/v1/refund-requests/"+folio+"/resolve", denied, resolutionBody); code == 200 || data["tickets"] != nil {
+			t.Fatalf("unauthorized actor resolved linked refund: %d", code)
+		}
+	}
+	if code, _ := request(http.MethodPost, "/v1/refund-requests/"+folio+"/resolve", buyers[4].token, resolutionBody); code == 200 {
+		t.Fatal("pending provider refund was falsely reconciled")
+	}
+	if got := query(fmt.Sprintf(`SELECT t.status,(SELECT count(*) FROM billing.refund_ticket_holds h WHERE h.ticket_id=t.id)
+		FROM ticketing.tickets t WHERE t.public_uuid='%s'`, refundTicketID)); got != "sold|1" || fakeRefundCreates.Load() != 1 {
+		t.Fatalf("pending provider review changed a ticket or retried refund: %s", got)
+	}
+	fakeRefundStatus.Store("succeeded")
+	if code, resolved := request(http.MethodPost, "/v1/refund-requests/"+folio+"/resolve", buyers[4].token, resolutionBody); code != 200 || resolved["status"] != "succeeded" || fakeRefundCreates.Load() != 1 {
+		t.Fatalf("verified administrative resolution failed: %d providerCreates=%d", code, fakeRefundCreates.Load())
 	}
 	if got := query(fmt.Sprintf(`SELECT t.status,(SELECT count(*) FROM billing.refunds r JOIN billing.payments p ON p.id=r.payment_id WHERE p.order_id=t.order_id AND r.status='succeeded'),
 		(SELECT count(*) FROM billing.refund_request_audit a JOIN billing.refund_requests rr ON rr.id=a.request_id WHERE rr.public_uuid='%s' AND a.to_status='succeeded')
