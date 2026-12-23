@@ -75,7 +75,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := h.grpcClient.Login(ctx, grpcReq)
 	if err != nil {
-		log.Printf("❌ Error en login gRPC: %v", err)
+		log.Printf("Login gRPC rejected")
 		sendJSONError(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}

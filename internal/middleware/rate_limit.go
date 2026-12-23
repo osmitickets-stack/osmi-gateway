@@ -7,33 +7,68 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 )
 
 type rateLimiter struct {
-	limiters map[string]*rate.Limiter
+	limiters map[string]*clientLimiter
 	mu       sync.Mutex
 	rate     rate.Limit
 	burst    int
 }
 
+type clientLimiter struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 var globalLimiter = &rateLimiter{
-	limiters: make(map[string]*rate.Limiter),
+	limiters: make(map[string]*clientLimiter),
 	rate:     10, // 10 peticiones por segundo
 	burst:    20, // burst de 20
+}
+
+// Registration performs a password hash and may send one SES challenge. Keep
+// it behind a narrower per-client budget as well as the per-mailbox DB limit.
+var registrationLimiter = &rateLimiter{
+	limiters: make(map[string]*clientLimiter),
+	rate:     1,
+	burst:    3,
 }
 
 func (rl *rateLimiter) getLimiter(ip string) *rate.Limiter {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	limiter, exists := rl.limiters[ip]
+	now := time.Now()
+	entry, exists := rl.limiters[ip]
 	if !exists {
-		limiter = rate.NewLimiter(rl.rate, rl.burst)
-		rl.limiters[ip] = limiter
+		// Bound the in-memory map when many clients rotate addresses. Evict
+		// stale entries first, then the oldest; this changes only throttling.
+		if len(rl.limiters) >= 10000 {
+			oldestKey := ""
+			var oldest time.Time
+			for key, candidate := range rl.limiters {
+				if now.Sub(candidate.lastSeen) > 30*time.Minute {
+					delete(rl.limiters, key)
+					continue
+				}
+				if oldestKey == "" || candidate.lastSeen.Before(oldest) {
+					oldestKey = key
+					oldest = candidate.lastSeen
+				}
+			}
+			if len(rl.limiters) >= 10000 && oldestKey != "" {
+				delete(rl.limiters, oldestKey)
+			}
+		}
+		entry = &clientLimiter{limiter: rate.NewLimiter(rl.rate, rl.burst)}
+		rl.limiters[ip] = entry
 	}
-	return limiter
+	entry.lastSeen = now
+	return entry.limiter
 }
 
 func RateLimit(next http.Handler) http.Handler {
@@ -104,6 +139,12 @@ func RateLimitWithTrustedProxies(next http.Handler, prefixes []netip.Prefix) htt
 		limiter := globalLimiter.getLimiter(ip)
 
 		if !limiter.Allow() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+			return
+		}
+		if (r.URL.Path == "/v1/users" || r.URL.Path == "/v1/users/confirm") &&
+			!registrationLimiter.getLimiter(ip).Allow() {
 			w.WriteHeader(http.StatusTooManyRequests)
 			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
 			return

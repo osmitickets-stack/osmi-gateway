@@ -21,7 +21,7 @@ const (
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
+		if _, err := uuid.Parse(requestID); err != nil || len(requestID) != 36 {
 			requestID = uuid.New().String()
 		}
 		ctx := context.WithValue(r.Context(), RequestIDKey, requestID)

@@ -49,6 +49,7 @@ var publicRoutes = []middleware.PublicRoute{
 	{Method: http.MethodPost, Path: "/v1/refund-requests/guest-access/verify"},
 	{Method: http.MethodPost, Path: "/v1/webhooks/stripe", DedicatedAuth: true},
 	{Method: http.MethodPost, Path: "/v1/users"},
+	{Method: http.MethodPost, Path: "/v1/users/confirm"},
 }
 
 func NewServer(cfg *config.Config) (*Server, error) {

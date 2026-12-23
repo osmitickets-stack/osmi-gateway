@@ -61,7 +61,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|26|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|28|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
@@ -223,6 +223,9 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		// Keep the real 10 rps / 20 burst limiter enabled. The large role matrix
 		// shares one loopback IP, so pace only the synthetic test client.
 		time.Sleep(110 * time.Millisecond)
+		if method == http.MethodPost && (path == "/v1/users" || path == "/v1/users/confirm") {
+			time.Sleep(time.Second) // keep the real registration budget enabled
+		}
 		req, err := http.NewRequest(method, httpServer.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
@@ -314,6 +317,7 @@ DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE email='a5-admin-created-%[1]s@example.invalid';
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
+DELETE FROM auth.customer_registration_challenges WHERE email::text LIKE 'a5-%%-%[1]s@example.invalid';
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
 COMMIT;`, unique, providerCode))
 	})
@@ -324,10 +328,27 @@ COMMIT;`, unique, providerCode))
 	buyers := make([]buyer, 6)
 	for i := range buyers {
 		buyers[i].email = fmt.Sprintf("a5-%d-%s@example.invalid", i, unique)
+		emailHash := sha256.Sum256([]byte(buyers[i].email))
+		t.Cleanup(func() {
+			query(fmt.Sprintf("DELETE FROM auth.customer_registration_send_attempts WHERE recipient_sha256='%s'", hex.EncodeToString(emailHash[:])))
+		})
 		payload, _ := json.Marshal(map[string]string{"name": "Synthetic Buyer", "email": buyers[i].email, "password": password, "role": "admin"})
-		code, created := request(http.MethodPost, "/v1/users", "", string(payload))
+		code, started := request(http.MethodPost, "/v1/users", "", string(payload))
+		if code != 200 || started["status"] != "verification_required" || started["userId"] != "" {
+			t.Fatalf("public registration response mismatch: HTTP=%d state=%v has_user_id=%t", code, started["status"], started["userId"] != "")
+		}
+		if got := query(fmt.Sprintf("SELECT count(*) FROM auth.users WHERE email='%s'", buyers[i].email)); got != "0" {
+			t.Fatal("unverified registration created an account")
+		}
+		var rawCode [32]byte
+		if _,err:=rand.Read(rawCode[:]);err!=nil { t.Fatal(err) }
+		challenge:=base64.RawURLEncoding.EncodeToString(rawCode[:])
+		digest:=sha256.Sum256([]byte(challenge))
+		if got:=query(fmt.Sprintf("UPDATE auth.customer_registration_challenges SET challenge_hash=decode('%s','hex'),delivery_status='accepted' WHERE email='%s' AND delivery_status='pending' RETURNING email::text",hex.EncodeToString(digest[:]),buyers[i].email));got!=buyers[i].email { t.Fatal("synthetic registration delivery fixture failed") }
+		confirm, _ := json.Marshal(map[string]string{"email": buyers[i].email, "code": challenge})
+		code, created := request(http.MethodPost, "/v1/users/confirm", "", string(confirm))
 		if code != 200 || created["role"] != "customer" {
-			t.Fatalf("public registration: status=%d role=%v", code, created["role"])
+			t.Fatalf("verified registration failed: status=%d", code)
 		}
 		buyers[i].id, _ = created["userId"].(string)
 		login, _ := json.Marshal(map[string]string{"email": buyers[i].email, "password": password})

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -35,5 +36,31 @@ func TestClientAddressTrustBoundary(t *testing.T) {
 	}
 	if got := clientAddress(httptest.NewRequest("GET", "/", nil), nil); got != "192.0.2.1" {
 		t.Fatalf("default peer = %q", got)
+	}
+}
+
+func TestRegistrationHasNarrowClientBudget(t *testing.T) {
+	handler := RateLimitWithTrustedProxies(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }), nil)
+	for i := 0; i < 4; i++ {
+		request := httptest.NewRequest(http.MethodPost, "/v1/users", nil)
+		request.RemoteAddr = "198.51.100.217:4000"
+		request.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := http.StatusNoContent
+		if i == 3 {
+			want = http.StatusTooManyRequests
+		}
+		if response.Code != want {
+			t.Fatalf("registration request %d returned %d, want %d", i, response.Code, want)
+		}
+	}
+	// The narrower budget must not block unrelated catalog reads.
+	request := httptest.NewRequest(http.MethodGet, "/v1/events", nil)
+	request.RemoteAddr = "198.51.100.217:4001"
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNoContent {
+		t.Fatal("registration throttling blocked catalog")
 	}
 }

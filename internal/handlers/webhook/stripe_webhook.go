@@ -51,7 +51,7 @@ func StripeWebhookHandler(conn *grpc.ClientConn) http.HandlerFunc {
 		})
 
 		if err != nil {
-			log.Printf("❌ Webhook error: %v", err)
+			log.Printf("Webhook processing failed")
 			w.WriteHeader(http.StatusBadRequest)
 			w.Write([]byte(`{"error":"webhook processing failed"}`))
 			return

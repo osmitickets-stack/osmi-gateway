@@ -91,6 +91,8 @@ func TestOnlyRequiredGuestOperationsArePublic(t *testing.T) {
 		{http.MethodPost, "/v1/refund-requests/folio-1/resolve", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/payments", http.StatusUnauthorized},
 		{http.MethodPost, "/v1/users", http.StatusNoContent},
+		{http.MethodPost, "/v1/users/confirm", http.StatusNoContent},
+		{http.MethodGet, "/v1/users/confirm", http.StatusUnauthorized},
 		{http.MethodGet, "/v1/users", http.StatusUnauthorized},
 	} {
 		response := httptest.NewRecorder()
@@ -123,6 +125,8 @@ func TestAllDeclaredRoutesAnonymousBoundary(t *testing.T) {
 		{"POST", "/v1/auth/logout", false},
 		{"POST", "/v1/auth/refresh", true},
 		{"POST", "/v1/users", true},
+		{"POST", "/v1/users/confirm", true},
+		{"GET", "/v1/users/confirm", false},
 		{"GET", "/v1/users/user-1", false},
 		{"PATCH", "/v1/users/user-1", false},
 		{"DELETE", "/v1/users/user-1", false},
