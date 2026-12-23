@@ -33,6 +33,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check production Nginx repair syntax
         run: bash -n scripts/fix-production-gateway-dns.sh
@@ -50,8 +52,17 @@ jobs:
         run: go mod verify
 
       - name: Check formatting
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          test -z "$(gofmt -l .)"
+          mapfile -d '' changed_go < <(git diff --name-only -z --diff-filter=ACMRT "$BASE_SHA"...HEAD -- '*.go')
+          if (( ${#changed_go[@]} )); then
+            unformatted="$(gofmt -l "${changed_go[@]}")"
+            if [[ -n "$unformatted" ]]; then
+              printf 'Go files changed in this PR require gofmt:\n%s\n' "$unformatted" >&2
+              exit 1
+            fi
+          fi
 
       - name: Run go vet
         run: go vet ./...

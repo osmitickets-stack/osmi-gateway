@@ -341,10 +341,14 @@ COMMIT;`, unique, providerCode))
 			t.Fatal("unverified registration created an account")
 		}
 		var rawCode [32]byte
-		if _,err:=rand.Read(rawCode[:]);err!=nil { t.Fatal(err) }
-		challenge:=base64.RawURLEncoding.EncodeToString(rawCode[:])
-		digest:=sha256.Sum256([]byte(challenge))
-		if got:=query(fmt.Sprintf("UPDATE auth.customer_registration_challenges SET challenge_hash=decode('%s','hex'),delivery_status='accepted' WHERE email='%s' AND delivery_status='pending' RETURNING email::text",hex.EncodeToString(digest[:]),buyers[i].email));got!=buyers[i].email { t.Fatal("synthetic registration delivery fixture failed") }
+		if _, err := rand.Read(rawCode[:]); err != nil {
+			t.Fatal(err)
+		}
+		challenge := base64.RawURLEncoding.EncodeToString(rawCode[:])
+		digest := sha256.Sum256([]byte(challenge))
+		if got := query(fmt.Sprintf("UPDATE auth.customer_registration_challenges SET challenge_hash=decode('%s','hex'),delivery_status='accepted' WHERE email='%s' AND delivery_status='pending' RETURNING email::text", hex.EncodeToString(digest[:]), buyers[i].email)); got != buyers[i].email {
+			t.Fatal("synthetic registration delivery fixture failed")
+		}
 		confirm, _ := json.Marshal(map[string]string{"email": buyers[i].email, "code": challenge})
 		code, created := request(http.MethodPost, "/v1/users/confirm", "", string(confirm))
 		if code != 200 || created["role"] != "customer" {
