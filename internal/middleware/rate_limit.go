@@ -1,47 +1,150 @@
 package middleware
 
 import (
+	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/time/rate"
 )
 
 type rateLimiter struct {
-	limiters map[string]*rate.Limiter
+	limiters map[string]*clientLimiter
 	mu       sync.Mutex
 	rate     rate.Limit
 	burst    int
 }
 
+type clientLimiter struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 var globalLimiter = &rateLimiter{
-	limiters: make(map[string]*rate.Limiter),
+	limiters: make(map[string]*clientLimiter),
 	rate:     10, // 10 peticiones por segundo
 	burst:    20, // burst de 20
+}
+
+// Registration performs a password hash and may send one SES challenge. Keep
+// it behind a narrower per-client budget as well as the per-mailbox DB limit.
+var registrationLimiter = &rateLimiter{
+	limiters: make(map[string]*clientLimiter),
+	rate:     1,
+	burst:    3,
 }
 
 func (rl *rateLimiter) getLimiter(ip string) *rate.Limiter {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	limiter, exists := rl.limiters[ip]
+	now := time.Now()
+	entry, exists := rl.limiters[ip]
 	if !exists {
-		limiter = rate.NewLimiter(rl.rate, rl.burst)
-		rl.limiters[ip] = limiter
+		// Bound the in-memory map when many clients rotate addresses. Evict
+		// stale entries first, then the oldest; this changes only throttling.
+		if len(rl.limiters) >= 10000 {
+			oldestKey := ""
+			var oldest time.Time
+			for key, candidate := range rl.limiters {
+				if now.Sub(candidate.lastSeen) > 30*time.Minute {
+					delete(rl.limiters, key)
+					continue
+				}
+				if oldestKey == "" || candidate.lastSeen.Before(oldest) {
+					oldestKey = key
+					oldest = candidate.lastSeen
+				}
+			}
+			if len(rl.limiters) >= 10000 && oldestKey != "" {
+				delete(rl.limiters, oldestKey)
+			}
+		}
+		entry = &clientLimiter{limiter: rate.NewLimiter(rl.rate, rl.burst)}
+		rl.limiters[ip] = entry
 	}
-	return limiter
+	entry.lastSeen = now
+	return entry.limiter
 }
 
 func RateLimit(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := r.RemoteAddr
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			ip = forwarded
+	return RateLimitWithTrustedProxies(next, nil)
+}
+
+// ParseTrustedProxyCIDRs rejects malformed configuration at startup. An empty
+// list means that forwarded addresses are never trusted.
+func ParseTrustedProxyCIDRs(value string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var prefixes []netip.Prefix
+	for _, item := range strings.Split(value, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(item))
+		if err != nil {
+			return nil, fmt.Errorf("invalid trusted proxy CIDR: %w", err)
 		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
+}
+
+func trusted(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, prefix := range prefixes {
+		if prefix.Contains(addr.Unmap()) {
+			return true
+		}
+	}
+	return false
+}
+
+func clientAddress(r *http.Request, prefixes []netip.Prefix) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	peer = peer.Unmap()
+	if !trusted(peer, prefixes) {
+		return peer.String()
+	}
+	current := peer
+	forwarded := r.Header.Get("X-Forwarded-For")
+	if forwarded == "" {
+		return current.String()
+	}
+	parts := strings.Split(forwarded, ",")
+	// Walk from the receiving proxy toward the client. Anything to the left
+	// of the first untrusted hop is client supplied and must be ignored.
+	for i := len(parts) - 1; i >= 0 && trusted(current, prefixes); i-- {
+		previous, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+		if err != nil {
+			return peer.String()
+		}
+		current = previous.Unmap()
+	}
+	return current.String()
+}
+
+func RateLimitWithTrustedProxies(next http.Handler, prefixes []netip.Prefix) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := clientAddress(r, prefixes)
 
 		limiter := globalLimiter.getLimiter(ip)
 
 		if !limiter.Allow() {
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+			return
+		}
+		if (r.URL.Path == "/v1/users" || r.URL.Path == "/v1/users/confirm") &&
+			!registrationLimiter.getLimiter(ip).Allow() {
 			w.WriteHeader(http.StatusTooManyRequests)
 			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
 			return

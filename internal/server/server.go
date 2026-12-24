@@ -27,9 +27,41 @@ type Server struct {
 	redisClient *cache.RedisClient
 }
 
+// Public routes are limited to flows that do not reveal customer records.
+// Customer profiles are created atomically by registration, not by an
+// unauthenticated /v1/customers request.
+var publicRoutes = []middleware.PublicRoute{
+	{Method: http.MethodPost, Path: "/v1/auth/login", DedicatedAuth: true},
+	{Method: http.MethodPost, Path: "/v1/auth/refresh", DedicatedAuth: true},
+	{Method: http.MethodGet, Path: "/v1/events"},
+	{Method: http.MethodGet, Path: "/v1/events/{public_id}"},
+	{Method: http.MethodGet, Path: "/v1/events/{public_id}/categories"},
+	{Method: http.MethodGet, Path: "/v1/ticket-types"},
+	{Method: http.MethodGet, Path: "/v1/ticket-types/{id}"},
+	{Method: http.MethodPost, Path: "/v1/orders"},
+	{Method: http.MethodPost, Path: "/v1/checkout-attempts/release-check"},
+	{Method: http.MethodPost, Path: "/v1/orders/{order_id}/confirmation"},
+	{Method: http.MethodPost, Path: "/v1/payments/intent"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests"},
+	{Method: http.MethodPost, Path: "/v1/refund-eligible-tickets"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests/{folio}/status"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests/guest-access/start"},
+	{Method: http.MethodPost, Path: "/v1/refund-requests/guest-access/verify"},
+	{Method: http.MethodPost, Path: "/v1/webhooks/stripe", DedicatedAuth: true},
+	{Method: http.MethodPost, Path: "/v1/users"},
+	{Method: http.MethodPost, Path: "/v1/users/confirm"},
+}
+
 func NewServer(cfg *config.Config) (*Server, error) {
+	trustedProxies, err := middleware.ParseTrustedProxyCIDRs(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.JWTSecret == "" {
 		return nil, fmt.Errorf("JWT_SECRET_KEY is required")
+	}
+	if cfg.RedisURL == "" {
+		return nil, fmt.Errorf("REDIS_URL is required for token revocation")
 	}
 
 	grpcConn, err := gatewayGrpc.NewClientConnection(cfg)
@@ -37,18 +69,14 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		return nil, err
 	}
 
-	// Inicializar Redis (opcional, para blacklist)
-	var redisClient *cache.RedisClient
-	if cfg.RedisURL != "" {
-		var err error
-		redisClient, err = cache.NewRedisClient(cfg.RedisURL, cfg.RedisPassword, cfg.RedisDB)
-		if err != nil {
-			grpcConn.Close()
-			return nil, fmt.Errorf("connect token revocation store: %w", err)
-		} else {
-			log.Println("✅ Redis connected for token blacklist")
-		}
+	// Private routes must never accept a previously revoked token while the
+	// revocation store is absent. A later Redis failure is handled by Auth.
+	redisClient, err := cache.NewRedisClient(cfg.RedisURL, cfg.RedisPassword, cfg.RedisDB)
+	if err != nil {
+		grpcConn.Close()
+		return nil, fmt.Errorf("connect token revocation store: %w", err)
 	}
+	log.Println("✅ Redis connected for token blacklist")
 
 	mux := runtime.NewServeMux(
 		runtime.WithIncomingHeaderMatcher(
@@ -78,23 +106,10 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	handler = middleware.Recovery(handler)
 	handler = middleware.RequestID(handler)
 	handler = middleware.Logging(handler)
-	handler = middleware.RateLimit(handler)
-	handler = middleware.AuthExcludingPaths(handler, []string{
-		"/v1/auth/login",
-		"/health",
-		"/v1/auth/refresh",
-		"/v1/events",
-		"/v1/events/",
-		"/v1/ticket-types",    // ← tipos de boleto públicos
-		"/v1/ticket-types/",   // ← Por si acaso
-		"/v1/customers",       // ← Permitir crear customer sin auth
-		"/v1/tickets/reserve", // ← Reserva pública
-		"/v1/orders",          // ← Órdenes públicas (invitado)
-		"/v1/payments",        // ← Pagos públicos (invitado)
-		"/v1/payments/intent",
-		"/v1/webhooks/stripe", // ← Webhook de Stripe
-		"/v1/users",           // ← Permitir registro de usuarios sin auth
-	}, cfg.JWTSecret, redisClient)
+	handler = middleware.RateLimitWithTrustedProxies(handler, trustedProxies)
+	handler = middleware.TicketTransferGate(handler, cfg.TicketTransfersEnabled)
+	handler = middleware.AuthWithPublicRoutes(handler, publicRoutes, cfg.JWTSecret, redisClient)
+	handler = middleware.PrivateNoStore(handler)
 	handler = middleware.CORS(handler)
 
 	mainMux := http.NewServeMux()
