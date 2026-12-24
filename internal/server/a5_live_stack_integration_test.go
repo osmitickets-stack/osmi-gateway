@@ -17,7 +17,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -36,9 +35,13 @@ import (
 // SES, and it refuses any database other than the synthetic A5 test cluster.
 func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	serverBinary := os.Getenv("OSMI_A5_SERVER_BINARY")
+	workerBinary := os.Getenv("OSMI_A5_WORKER_TEST_BINARY")
 	databaseURL := os.Getenv("OSMI_TEST_DATABASE_URL")
 	if serverBinary == "" || databaseURL == "" {
 		t.Skip("set OSMI_A5_SERVER_BINARY and OSMI_TEST_DATABASE_URL for the isolated live-stack test")
+	}
+	if workerBinary == "" {
+		t.Fatal("set OSMI_A5_WORKER_TEST_BINARY to the isolated email-worker test binary")
 	}
 	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/osmidb_test?") {
 		t.Fatal("refusing to run outside the isolated A5 PostgreSQL cluster")
@@ -61,7 +64,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|28|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|29|f" {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
@@ -145,7 +148,6 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, serverBinary)
 	isolatedHome := t.TempDir()
-	challengeCapture := filepath.Join(isolatedHome, "synthetic-refund-challenge")
 	cmd.Dir = isolatedHome // Never load a repository or production .env file.
 	// Do not inherit AWS, Stripe or other credentials from the developer's
 	// machine. The child needs only a minimal Windows runtime and synthetic data.
@@ -175,7 +177,6 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_TICKET_REFUNDS_ENABLED=true",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
-		"OSMI_A5_CHALLENGE_CAPTURE=" + challengeCapture,
 		"HTTP_PROXY=http://127.0.0.1:1",
 		"HTTPS_PROXY=http://127.0.0.1:1",
 		"NO_PROXY=127.0.0.1,localhost",
@@ -1690,22 +1691,97 @@ COMMIT;`, unique, providerCode))
 	if code, _ := request(http.MethodPost, "/v1/refund-requests/guest-access/start", "", string(guestStartWrong)); code != 200 {
 		t.Fatalf("unknown guest address revealed an account state: %d", code)
 	}
-	if _, err := os.Stat(challengeCapture); !os.IsNotExist(err) {
-		t.Fatal("wrong guest address produced a challenge")
+	guestStateSQL := fmt.Sprintf(`SELECT a.challenge_delivery_status,a.challenge_hash IS NULL,
+		a.challenge_attempt_id IS NULL FROM billing.refund_guest_access a
+		JOIN billing.refund_requests r ON r.id=a.request_id WHERE r.public_uuid='%s'`, folio)
+	if got := query(guestStateSQL); got != "" {
+		t.Fatal("wrong guest address queued a challenge")
 	}
 	guestStart, _ := json.Marshal(map[string]string{"folio": folio, "email": checkoutEmail})
 	if code, _ := request(http.MethodPost, "/v1/refund-requests/guest-access/start", "", string(guestStart)); code != 200 {
 		t.Fatalf("original guest channel could not start recovery: %d", code)
 	}
-	challenge, err := os.ReadFile(challengeCapture)
-	if err != nil || len(challenge) < 30 {
-		t.Fatalf("isolated challenge was not captured: %v", err)
+	if got := query(guestStateSQL); got != "pending|t|t" {
+		t.Fatalf("Server did not queue recovery with the Worker offline: %s", got)
+	}
+	recoveryCode := make(chan string, 2)
+	fakeSES := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Destination struct{ ToAddresses []string }
+			Content     struct {
+				Simple struct {
+					Body struct{ Text struct{ Data string } }
+				}
+			}
+			EmailTags []struct{ Name, Value string }
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/email/outbound-emails" ||
+			json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&input) != nil ||
+			len(input.Destination.ToAddresses) != 1 || input.Destination.ToAddresses[0] != checkoutEmail ||
+			len(input.EmailTags) != 1 || input.EmailTags[0].Name != "osmi_attempt_id" {
+			http.Error(w, "invalid synthetic SES send", http.StatusBadRequest)
+			return
+		}
+		const prefix = "Tu código de acceso temporal es: "
+		line, _, _ := strings.Cut(input.Content.Simple.Body.Text.Data, "\n")
+		code, ok := strings.CutPrefix(line, prefix)
+		if !ok || len(code) != 43 {
+			http.Error(w, "invalid synthetic code shape", http.StatusBadRequest)
+			return
+		}
+		select {
+		case recoveryCode <- code:
+		default:
+			http.Error(w, "too many sends", http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"MessageId":"a5-refund-guest-synthetic"}`)
+	}))
+	defer fakeSES.Close()
+	runWorker := func(flag string) error {
+		workerCtx, stopWorker := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stopWorker()
+		worker := exec.CommandContext(workerCtx, workerBinary, "-test.run=^TestA5RefundGuestWorkerProcess$")
+		worker.Dir = isolatedHome
+		worker.Env = []string{
+			"SYSTEMROOT=" + os.Getenv("SYSTEMROOT"), "WINDIR=" + os.Getenv("WINDIR"),
+			"OSMI_TEST_DATABASE_URL=" + databaseURL,
+			"OSMI_A5_WORKER_SES_ENDPOINT=" + fakeSES.URL,
+			"OSMI_TICKET_REFUNDS_ENABLED=" + flag,
+			"SMTP_FROM=boletos@myosmi.com", "SMTP_REPLY_TO=refund-fixture@example.invalid",
+			"SES_CONFIGURATION_SET=osmi-transactional-prod",
+		}
+		output, err := worker.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("isolated Worker exited: %w: %s", err, output)
+		}
+		return nil
+	}
+	if err := runWorker("false"); err != nil || len(recoveryCode) != 0 || query(guestStateSQL) != "pending|t|t" {
+		t.Fatalf("disabled Worker processed guest recovery: %v", err)
+	}
+	workResults := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { workResults <- runWorker("true") }()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-workResults; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(recoveryCode) != 1 || query(guestStateSQL) != "accepted|f|f" {
+		t.Fatal("concurrent Worker cycles failed to dispatch one code")
+	}
+	challenge := <-recoveryCode
+	if err := runWorker("true"); err != nil || len(recoveryCode) != 0 || query(guestStateSQL) != "accepted|f|f" {
+		t.Fatalf("restarted Worker resent a code: %v", err)
 	}
 	wrongCode, _ := json.Marshal(map[string]string{"folio": folio, "code": "invalid-synthetic-code"})
 	if code, data := request(http.MethodPost, "/v1/refund-requests/guest-access/verify", "", string(wrongCode)); code == 200 || data["accessToken"] != nil {
 		t.Fatal("wrong guest code produced private access")
 	}
-	validCode, _ := json.Marshal(map[string]string{"folio": folio, "code": string(challenge)})
+	validCode, _ := json.Marshal(map[string]string{"folio": folio, "code": challenge})
 	code, access := request(http.MethodPost, "/v1/refund-requests/guest-access/verify", "", string(validCode))
 	accessToken, _ := access["accessToken"].(string)
 	if code != 200 || accessToken == "" {
