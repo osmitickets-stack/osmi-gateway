@@ -70,6 +70,9 @@ jobs:
       - name: Run unit tests
         run: go test ./... -count=1 -race -coverprofile=coverage.out
 
+      - name: Build release image without publishing
+        run: docker build --tag osmi-gateway:ci .
+
       - name: Upload coverage
         uses: actions/upload-artifact@v4
         with:
