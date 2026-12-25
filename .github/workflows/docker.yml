@@ -6,6 +6,11 @@ on:
       - main
 
   workflow_dispatch:
+    inputs:
+      promote_latest:
+        description: Explicitly update latest from main
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,6 +35,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      - name: Guard latest promotion
+        if: inputs.promote_latest
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo 'latest promotion is allowed only from main' >&2
+            exit 1
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,10 +68,10 @@ jobs:
         with:
           images: ghcr.io/${{ env.IMAGE_NAME }}
 
+          flavor: latest=false
           tags: |
-            type=raw,value=latest
-            type=ref,event=branch
-            type=sha
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promote_latest }}
 
           labels: |
             org.opencontainers.image.title=OSMI Gateway
@@ -71,6 +83,7 @@ jobs:
             org.opencontainers.image.created=${{ github.event.head_commit.timestamp }}
 
       - name: Build and Push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -90,6 +103,6 @@ jobs:
 
       - name: Image summary
         run: |
-          echo "Docker image published successfully."
-          echo "Image:"
-          echo "ghcr.io/${{ env.IMAGE_NAME }}"
+          printf 'Gateway image: ghcr.io/%s@%s\n' "$IMAGE_NAME" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
