@@ -40,7 +40,8 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	databaseURL := os.Getenv("OSMI_TEST_DATABASE_URL")
 	guestRecovery := os.Getenv("OSMI_A54_TEST") == "1"
 	buyerSupport := os.Getenv("OSMI_A55_TEST") == "1"
-	if buyerSupport && guestRecovery {
+	combined := os.Getenv("OSMI_A56_TEST") == "1"
+	if (buyerSupport && guestRecovery) || (combined && (buyerSupport || guestRecovery)) {
 		t.Fatal("select one isolated suite")
 	}
 	if serverBinary == "" || databaseURL == "" {
@@ -53,8 +54,8 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	if guestRecovery {
 		testDB, guard = "osmidb_a54", "osmi-a54-isolated-v1|30|f"
 	}
-	if buyerSupport {
-		testDB, guard = "osmidb_a55", "osmi-a55-isolated-v1|31|f"
+	if buyerSupport || combined {
+		testDB, guard = "osmidb_a56", "osmi-a56-isolated-v1|32|f"
 	}
 	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/"+testDB+"?") {
 		t.Fatal("refusing to run outside the isolated A5 PostgreSQL cluster")
@@ -93,7 +94,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	fakeRefundFolio.Store("")
 	fakeStripe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if buyerSupport && r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_a55_isolated" {
+		if (buyerSupport || combined) && r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_a55_isolated" {
 			var amount int64 = 2000
 			if supportPaymentInvalid.Load() {
 				amount = 1999
@@ -201,8 +202,8 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_TICKET_REFUNDS_ENABLED=true",
-		"OSMI_GUEST_PURCHASE_RECOVERY_ENABLED=" + strconv.FormatBool((buyerSupport || guestRecovery) && os.Getenv("OSMI_A54_SERVER_DISABLED") != "1"),
-		"OSMI_BUYER_SUPPORT_ENABLED=" + strconv.FormatBool(buyerSupport && os.Getenv("OSMI_A55_SERVER_DISABLED") != "1"),
+		"OSMI_GUEST_PURCHASE_RECOVERY_ENABLED=" + strconv.FormatBool((buyerSupport || guestRecovery || combined) && os.Getenv("OSMI_A54_SERVER_DISABLED") != "1"),
+		"OSMI_BUYER_SUPPORT_ENABLED=" + strconv.FormatBool((buyerSupport || combined) && os.Getenv("OSMI_A55_SERVER_DISABLED") != "1"),
 		"OSMI_SUPPORT_MEETING_ORIGIN=https://meeting.example.invalid",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
 		"HTTP_PROXY=http://127.0.0.1:1",
@@ -237,7 +238,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		conn.Close()
 	}
 
-	if buyerSupport && os.Getenv("OSMI_A55_FRONT_ROOT") != "" {
+	if (buyerSupport || combined) && os.Getenv("OSMI_A55_FRONT_ROOT") != "" {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal("allocate synthetic Front port")
@@ -264,6 +265,25 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	httpServer := httptest.NewServer(gw.httpServer.Handler)
 	t.Cleanup(httpServer.Close)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
+	if combined {
+		if os.Getenv("OSMI_A54_FRONT_ROOT") == "" || os.Getenv("OSMI_A55_FRONT_ROOT") == "" {
+			t.Fatal("A5.6 requires full browser coverage for both recovery flows")
+		}
+		if !t.Run("guest mailbox recovery/schema32", func(t *testing.T) {
+			runA54Live(t, query, httpServer.URL, workerBinary, databaseURL)
+		}) {
+			return
+		}
+		if !t.Run("exceptional support and scanner/schema32", func(t *testing.T) {
+			runA55Live(t, query, httpServer.URL, workerBinary, databaseURL, secret, supportOrderID, &supportPaymentInvalid)
+		}) {
+			return
+		}
+		if fakeIntentCreates.Load() != 0 || fakeRefundCreates.Load() != 0 {
+			t.Fatal("the two recovery flows issued financial operations")
+		}
+		t.Log("A56_RECOVERY_AND_SUPPORT_ON_COMMON_STACK=PASS")
+	}
 	if buyerSupport {
 		runA55Live(t, query, httpServer.URL, workerBinary, databaseURL, secret, supportOrderID, &supportPaymentInvalid)
 		if fakeIntentCreates.Load() != 0 || fakeRefundCreates.Load() != 0 {
@@ -1179,16 +1199,26 @@ COMMIT;`, unique, providerCode))
 	if got := query(fmt.Sprintf("SELECT status,validation_count,checked_in_by=%s FROM ticketing.tickets WHERE public_uuid='%s'", staffInternalID, ticketID)); got != "checked_in|1|t" {
 		t.Fatal("event management changed ticket check-in")
 	}
-	// The transfer service's atomic rotation is covered by its existing DB
-	// integration test. Here we seed only its resulting synthetic DB state to
-	// verify that the public HTTP validator and buyer view reject the old QR.
+	// The combined run performs real concurrent HTTP transfers on a locally
+	// enabled Gateway. The older standalone fixture retains its seeded state.
 	transferTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-transfer-%s',10,'MXN',2,0,1) RETURNING id", eventID, unique))
 	transferTicketID := uuid.NewString()
 	priorQR := a5SyntheticCredential(transferTicketID, false)
 	currentQR := a5SyntheticCredential(transferTicketID, true)
 	recipientCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[1].email))
 	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,order_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,%s,'A5-transfer-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", transferTicketID, transferTypeID, eventID, ownerCustomer, paidTicketOrderID, unique, priorQR))
-	query(fmt.Sprintf("UPDATE ticketing.tickets SET customer_id=%s,qr_code_data='%s',transferred_from=%s,transferred_at=NOW() WHERE public_uuid='%s' RETURNING id", recipientCustomer, currentQR, ownerCustomer, transferTicketID))
+	if combined {
+		recipientPublicID := query("SELECT public_uuid FROM crm.customers WHERE id=" + recipientCustomer)
+		a56ExerciseHTTPTransfer(t, cfg, httpClient, transferTicketID, recipientPublicID, buyers[0].token, buyers[1].token)
+		currentQR = query(fmt.Sprintf("SELECT qr_code_data FROM ticketing.tickets WHERE public_uuid='%s'", transferTicketID))
+		if currentQR == "" || currentQR == priorQR ||
+			query(fmt.Sprintf("SELECT customer_id=%s AND transferred_from=%s AND transferred_at IS NOT NULL FROM ticketing.tickets WHERE public_uuid='%s'",
+				recipientCustomer, ownerCustomer, transferTicketID)) != "t" {
+			t.Fatal("transfer did not preserve the replacement QR and owner")
+		}
+	} else {
+		query(fmt.Sprintf("UPDATE ticketing.tickets SET customer_id=%s,qr_code_data='%s',transferred_from=%s,transferred_at=NOW() WHERE public_uuid='%s' RETURNING id", recipientCustomer, currentQR, ownerCustomer, transferTicketID))
+	}
 	transferSnapshot := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID))
 	// The organizer panel consumes the actual protobuf JSON contract. A checked-in
 	// and a transferred sold ticket are both valid; no financial estimate is sent.
@@ -2143,6 +2173,9 @@ COMMIT;`, unique, providerCode))
 		t.Fatalf("refund route with feature flag absent: status=%d, want 503", disabledResponse.StatusCode)
 	}
 	t.Log("A5 live-stack registration, ticket QR, read-only access, A/B, forged claims and inactive user: PASS")
+	if combined {
+		t.Log("A56_CORE_PAYMENTS_REFUNDS_ROLES_TRANSFER_CHECKIN_SCHEMA32=PASS")
+	}
 }
 
 // Fixture-only issuer: the key exists solely in this isolated child process.

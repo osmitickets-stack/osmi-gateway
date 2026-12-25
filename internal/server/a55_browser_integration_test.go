@@ -16,7 +16,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func runA55Browser(t *testing.T, gateway, staffToken, mailbox string, prepare func(string), dispatch func() string) {
+func runA55Browser(t *testing.T, gateway, staffToken, mailbox string, prepare func(string), dispatch func() string, scan func(string)) {
 	t.Helper()
 	front := os.Getenv("OSMI_A55_FRONT_ROOT")
 	if front == "" {
@@ -31,8 +31,8 @@ func runA55Browser(t *testing.T, gateway, staffToken, mailbox string, prepare fu
 		t.Fatal("missing A5.5 browser fixture")
 	}
 	type event struct {
-		operation, folio string
-		done             chan string
+		operation, folio, credential string
+		done                         chan string
 	}
 	events := make(chan event)
 	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -40,18 +40,18 @@ func runA55Browser(t *testing.T, gateway, staffToken, mailbox string, prepare fu
 			w.WriteHeader(405)
 			return
 		}
-		var in struct{ Folio string }
+		var in struct{ Folio, Credential string }
 		if json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&in) != nil {
 			w.WriteHeader(400)
 			return
 		}
-		if r.URL.Path != "/prepare" && r.URL.Path != "/dispatch" {
+		if r.URL.Path != "/prepare" && r.URL.Path != "/dispatch" && r.URL.Path != "/scan" {
 			w.WriteHeader(404)
 			return
 		}
 		result := make(chan string, 1)
 		select {
-		case events <- event{r.URL.Path, in.Folio, result}:
+		case events <- event{r.URL.Path, in.Folio, in.Credential, result}:
 		case <-r.Context().Done():
 			return
 		}
@@ -96,6 +96,9 @@ func runA55Browser(t *testing.T, gateway, staffToken, mailbox string, prepare fu
 				}
 				prepare(parsed.String())
 				req.done <- "ready"
+			} else if req.operation == "/scan" {
+				scan(req.credential)
+				req.done <- "validated"
 			} else {
 				req.done <- dispatch()
 			}

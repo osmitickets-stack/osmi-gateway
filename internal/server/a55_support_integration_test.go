@@ -77,7 +77,7 @@ func runA55Live(t *testing.T, query func(string) string, gateway, workerBinary, 
 		provider = query("INSERT INTO billing.payment_providers(code,name) VALUES('stripe','Fixture Stripe') RETURNING id")
 	}
 	organizer := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES('A55 Fixture','a55-%s','fixture@example.invalid') RETURNING id", suffix))
-	event := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,venue_name,timezone) VALUES(%s,'a55-%s','Evento A55',now()+interval '3 hours',now()+interval '5 hours','published','Sala A55','America/Mexico_City') RETURNING id", organizer, suffix))
+	event := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,venue_name,timezone) VALUES(%s,'a55-%s','Evento A55',now()+interval '30 minutes',now()+interval '5 hours','published','Sala A55','America/Mexico_City') RETURNING id", organizer, suffix))
 	ticketType := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity) VALUES(%s,'General A55',10,'MXN',20) RETURNING id", event))
 	var caseIDs []string
 	t.Cleanup(func() {
@@ -388,10 +388,26 @@ func runA55Live(t *testing.T, query func(string) string, gateway, workerBinary, 
 	if detail["qrPngBase64"] == nil || detail["qrPngBase64"] == "" || (detail["qrCredential"] != nil && detail["qrCredential"] != "") {
 		t.Fatal("verified scope did not produce a private QR image")
 	}
+	alias := query(fmt.Sprintf(`SELECT b.qr_alias FROM billing.buyer_support_tickets b
+	  JOIN ticketing.tickets t ON b.ticket_id=t.id WHERE b.case_id='%s' AND t.public_uuid='%s'`, folio, selected))
+	scoped := a56SyntheticSupportCredential(alias)
+	a56AssertSupportScanner(t, post, b.token, staff.token, event, scoped, selected, query, false)
+	a56AssertScopeIsReadOnly(t, query, selected)
+	code, _ = post("guest-recovery/end", "", map[string]string{"accessToken": token})
+	check(code, 200, "close browser access")
+	code, _ = post("guest-recovery/tickets", "", map[string]string{"accessToken": token})
+	check(code, 401, "closed browser access")
+	a56AssertSupportScanner(t, post, b.token, staff.token, event, scoped, selected, query, false)
 	check(do(a, folio, "revoke", nil), 200, "administrative revocation")
+	a56AssertSupportScanner(t, post, b.token, staff.token, event, scoped, selected, query, true)
+	a56AssertOriginalStillValid(t, post, b.token, event, selected, query)
+	a56AssertScopeIsReadOnly(t, query, selected)
+	t.Log("A56_EXCEPTIONAL_QR_REVOCATION_PRESERVES_ORIGINAL=PASS")
 	code, _ = post("guest-recovery/tickets", "", map[string]string{"accessToken": token})
 	check(code, 401, "revoked session")
+	var displayed, browserCaseID string
 	runA55Browser(t, gateway, staff.token, newMailbox, func(browserFolio string) {
+		browserCaseID = browserFolio
 		caseIDs = append(caseIDs, browserFolio)
 		check(do(a, browserFolio, "claim", nil), 200, "browser case intake")
 		check(schedule(a, browserFolio, "meeting.example.invalid"), 200, "browser first review appointment")
@@ -411,9 +427,27 @@ func runA55Live(t *testing.T, query func(string) string, gateway, workerBinary, 
 			t.Fatalf("browser flow delivery count %d", sends)
 		}
 		return codeSent
+	}, func(scanned string) {
+		browserAlias := query(fmt.Sprintf(`SELECT qr_alias FROM billing.buyer_support_tickets WHERE case_id='%s'`,
+			uuid.MustParse(browserCaseID)))
+		if scanned != a56SyntheticSupportCredential(browserAlias) {
+			t.Fatal("displayed QR escaped the scope of its support case")
+		}
+		displayed = scanned
+		a56AssertSupportScanner(t, post, b.token, staff.token, event, displayed, selected, query, false)
 	})
 	if business() != before {
 		t.Fatal("support effects changed existing financial or ticket data")
+	}
+	if displayed != "" {
+		a56RaceOriginalAndSupportCheckIn(t, post, query, b.token, event, selected, displayed)
+		check(do(a, browserCaseID, "revoke", nil), 200, "revoke actual displayed case")
+		a56AssertSupportScanner(t, post, b.token, staff.token, event, displayed, selected, query, true)
+		originalStatus, original := post("tickets/validate", b.token,
+			a56ScannerInput(a56EventPublicID(query, event), a5SyntheticCredential(selected, false)))
+		if originalStatus != 200 || original["result"] != "ALREADY_CHECKED_IN" {
+			t.Fatal("support revocation rewrote the recorded admission")
+		}
 	}
 	t.Log("A55_HTTP_MTLS_DB_WORKER=PASS")
 }
