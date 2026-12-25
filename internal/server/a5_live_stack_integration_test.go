@@ -317,6 +317,7 @@ DELETE FROM ticketing.categories WHERE event_id IN (SELECT public_uuid FROM tick
 DELETE FROM ticketing.events WHERE slug IN ('a5-%[1]s','a5-b-%[1]s','a5-managed-%[1]s','a5-admin-%[1]s','a5-denied-%[1]s');
 DELETE FROM ticketing.organizers WHERE slug IN ('a5-%[1]s','a5-b-%[1]s');
 DELETE FROM crm.customers WHERE email='a5-admin-created-%[1]s@example.invalid';
+DELETE FROM crm.customers WHERE user_id IS NULL AND email IN ('a5-0-%[1]s@example.invalid','a5-checkout-%[1]s@example.invalid');
 DELETE FROM crm.customers WHERE user_id IN (SELECT id FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid');
 DELETE FROM auth.customer_registration_challenges WHERE email::text LIKE 'a5-%%-%[1]s@example.invalid';
 DELETE FROM auth.users WHERE email LIKE 'a5-%%-%[1]s@example.invalid';
@@ -327,6 +328,7 @@ COMMIT;`, unique, providerCode))
 	// enter through the same public registration flow. Their privileged DB
 	// assignments below exist only inside this guarded synthetic database.
 	buyers := make([]buyer, 6)
+	guestProfileID := query(fmt.Sprintf("INSERT INTO crm.customers(full_name,email) VALUES ('Synthetic Buyer','a5-0-%s@example.invalid') RETURNING id", unique))
 	for i := range buyers {
 		buyers[i].email = fmt.Sprintf("a5-%d-%s@example.invalid", i, unique)
 		emailHash := sha256.Sum256([]byte(buyers[i].email))
@@ -367,6 +369,9 @@ COMMIT;`, unique, providerCode))
 		if got := query(fmt.Sprintf("SELECT count(*), bool_and(NOT is_staff AND NOT is_superuser), (SELECT count(*) FROM crm.customers WHERE user_id=u.id) FROM auth.users u WHERE email='%s' GROUP BY u.id", buyer.email)); got != "1|t|1" {
 			t.Fatalf("registration was not committed as one customer profile: %q", got)
 		}
+	}
+	if got := query(fmt.Sprintf("SELECT user_id IS NULL FROM crm.customers WHERE id=%s", guestProfileID)); got != "t" {
+		t.Fatal("creating and signing into an account reassigned the pre-existing guest profile")
 	}
 	staffInternalID := query(fmt.Sprintf("UPDATE auth.users SET is_staff=true WHERE email='%s' RETURNING id", buyers[2].email))
 	otherStaffInternalID := query(fmt.Sprintf("UPDATE auth.users SET is_staff=true WHERE email='%s' RETURNING id", buyers[5].email))
@@ -537,12 +542,21 @@ COMMIT;`, unique, providerCode))
 		}
 		if code == 200 {
 			customers, _ := result["customers"].([]any)
-			if len(customers) != 1 {
+			if len(customers) != 2 {
 				t.Fatalf("admin email search returned %d profiles", len(customers))
 			}
-			profile, _ := customers[0].(map[string]any)
-			if profile["publicId"] != ownerCustomerPublicID || profile["passwordHash"] != nil || profile["qrCredential"] != nil || profile["token"] != nil {
-				t.Fatal("admin profile search returned wrong owner or sensitive credential")
+			guestPublicID := query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", guestProfileID))
+			seen := map[string]bool{}
+			for _, customer := range customers {
+				profile, _ := customer.(map[string]any)
+				publicID, _ := profile["publicId"].(string)
+				seen[publicID] = true
+				if profile["passwordHash"] != nil || profile["qrCredential"] != nil || profile["token"] != nil {
+					t.Fatal("admin profile search returned a sensitive credential")
+				}
+			}
+			if !seen[ownerCustomerPublicID] || !seen[guestPublicID] {
+				t.Fatal("admin profile search did not distinguish the registered and guest profiles")
 			}
 		}
 	}
@@ -730,6 +744,9 @@ COMMIT;`, unique, providerCode))
 			t.Fatal(err)
 		}
 		logoutBody, _ := json.Marshal(map[string]string{"token": logoutToken})
+		if code, _ := request(http.MethodPost, "/v1/auth/logout", buyers[0].token, string(logoutBody)); code != 403 {
+			t.Fatalf("logout accepted a credential other than the current session: %d", code)
+		}
 		if code, _ := request(http.MethodPost, "/v1/auth/logout", logoutToken, string(logoutBody)); code != 200 {
 			t.Fatalf("valid isolated logout: status=%d", code)
 		}
@@ -1217,7 +1234,7 @@ COMMIT;`, unique, providerCode))
 		"checkout_proof_sha256":     hex.EncodeToString(proofHash[:]),
 		"checkout_proof_expires_at": time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
 	})
-	guestOrderID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_email,customer_name,subtotal,total_amount,currency,status,payment_status,metadata) VALUES ('a5-guest-%s@example.invalid','A5 Guest',10,10,'MXN','pending','paid','%s'::jsonb) RETURNING id", unique, metadata))
+	guestOrderID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_email,customer_name,subtotal,total_amount,currency,status,payment_status,metadata) VALUES ('%s','Synthetic Buyer',10,10,'MXN','pending','paid','%s'::jsonb) RETURNING id", buyers[0].email, metadata))
 	guestOrderPublicID := query(fmt.Sprintf("SELECT public_uuid FROM billing.orders WHERE id=%s", guestOrderID))
 	query(fmt.Sprintf("INSERT INTO billing.order_items(order_id,ticket_type_id,quantity,unit_price,total_price,base_price) VALUES (%s,%s,1,10,10,10) RETURNING id", guestOrderID, typeID))
 	providerID := query(fmt.Sprintf("INSERT INTO billing.payment_providers(code,name) VALUES ('%s','A5 Isolated Provider') RETURNING id", providerCode))
@@ -1248,6 +1265,9 @@ COMMIT;`, unique, providerCode))
 				t.Fatal("denied guest confirmation disclosed purchase details")
 			}
 		})
+	}
+	if code, result := request(http.MethodPost, "/v1/orders/"+guestOrderPublicID+"/confirmation", buyers[0].token, string(missingBody)); code != 404 || result["items"] != nil {
+		t.Fatal("an authenticated buyer recovered a guest order using a matching email")
 	}
 	if got := query(fmt.Sprintf("SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s", guestOrderID)); got != guestSnapshot {
 		t.Fatal("guest confirmation modified the order")
@@ -1362,6 +1382,7 @@ COMMIT;`, unique, providerCode))
 	query(fmt.Sprintf("UPDATE ticketing.events SET starts_at=NOW()+INTERVAL '1 day',ends_at=NOW()+INTERVAL '1 day 2 hours' WHERE id=%s", eventID))
 	checkoutTypeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-checkout-%s',10,'MXN',2,0,0) RETURNING public_uuid", eventID, unique))
 	checkoutEmail := "a5-checkout-" + unique + "@example.invalid"
+	query(fmt.Sprintf("INSERT INTO crm.customers(full_name,email) VALUES ('A5 Synthetic Checkout','%s') RETURNING id", checkoutEmail))
 	attemptID := uuid.NewString()
 	checkoutProofBytes := make([]byte, 32)
 	if _, err := rand.Read(checkoutProofBytes); err != nil {
@@ -1375,6 +1396,7 @@ COMMIT;`, unique, providerCode))
 	recoveryKey := base64.RawURLEncoding.EncodeToString(recoveryBytes)
 	checkoutRequest := map[string]any{
 		"customerEmail": checkoutEmail, "customerName": "A5 Synthetic Checkout",
+		"customerId":        ownerCustomerPublicID,
 		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
 		"checkoutAttemptId": attemptID, "checkoutProof": checkoutProof,
 		"checkoutRecoveryKey": recoveryKey,
@@ -1399,7 +1421,7 @@ COMMIT;`, unique, providerCode))
 	if secondCode != 200 || secondOrder["publicId"] != firstOrderID || secondOrder["checkoutProof"] != checkoutProof {
 		t.Fatalf("HTTP retry created another order: status=%d", secondCode)
 	}
-	if got := query(fmt.Sprintf("SELECT count(*),(SELECT count(*) FROM ticketing.tickets WHERE order_id=o.id),(SELECT reserved_quantity FROM ticketing.ticket_types WHERE public_uuid='%s') FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id", checkoutTypeID, firstOrderID)); got != "1|1|1" {
+	if got := query(fmt.Sprintf("SELECT count(*),(SELECT count(*) FROM ticketing.tickets WHERE order_id=o.id),(SELECT reserved_quantity FROM ticketing.ticket_types WHERE public_uuid='%s'),o.customer_id IS NULL FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id", checkoutTypeID, firstOrderID)); got != "1|1|1|t" {
 		t.Fatalf("HTTP replay changed order/ticket/reservation counts: %q", got)
 	}
 	checkoutRequest["checkoutProof"] = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
@@ -1799,8 +1821,18 @@ COMMIT;`, unique, providerCode))
 		t.Fatal(err)
 	}
 	registeredProof := base64.RawURLEncoding.EncodeToString(registeredProofBytes)
+	query(fmt.Sprintf("UPDATE auth.users SET email_verified=false WHERE email='%s'", buyers[0].email))
+	incorrectCheckoutEmail, _ := json.Marshal(map[string]any{
+		"customerEmail": buyers[1].email, "customerName": "Synthetic Buyer",
+		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
+		"checkoutAttemptId": uuid.NewString(), "checkoutProof": registeredProof,
+	})
+	if code, _ := request(http.MethodPost, "/v1/orders", buyers[0].token, string(incorrectCheckoutEmail)); code != 400 && code != 403 {
+		t.Fatalf("checkout accepted an email outside the current account: %d", code)
+	}
 	registeredBody, _ := json.Marshal(map[string]any{
 		"customerEmail": buyers[0].email, "customerName": "Synthetic Buyer",
+		"customerId":        query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", recipientCustomer)),
 		"items":             []map[string]any{{"ticketTypeId": checkoutTypeID, "quantity": 1}},
 		"checkoutAttemptId": uuid.NewString(), "checkoutProof": registeredProof,
 	})
@@ -1813,7 +1845,7 @@ COMMIT;`, unique, providerCode))
 		t.Fatalf("authenticated checkout replay changed order: %d", code)
 	}
 	if got := query(fmt.Sprintf(`SELECT count(*),(SELECT count(*) FROM ticketing.tickets WHERE order_id=o.id),
-		(o.customer_id IS NOT NULL)::text FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id`, registered["publicId"])); got != "1|1|true" {
+		(o.customer_id=%s)::text FROM billing.orders o WHERE public_uuid='%s' GROUP BY o.id`, ownerCustomer, registered["publicId"])); got != "1|1|true" {
 		t.Fatalf("authenticated checkout ownership/count mismatch: %s", got)
 	}
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code != 200 {
