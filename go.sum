@@ -28,6 +28,8 @@ github.com/klauspost/cpuid/v2 v2.0.9 h1:lgaqFMSdTdQYdZ04uHyN2d/eKdOMyi2YLSvlQIBF
 github.com/klauspost/cpuid/v2 v2.0.9/go.mod h1:FInQzS24/EEf25PyTYn52gqo7WaD8xa0213Md/qVLRg=
 github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261223005344-f9802713714b h1:TsG/V/IkuR1fl/sZRKOd3rMhJNP7RU+8ARM2nMHCcdA=
 github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261223005344-f9802713714b/go.mod h1:Mv25OmBaioBwKwaUFVaS03kF4cQxfopg+zw2/0kT/60=
+github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225061117-f6dae2e32fb3 h1:d5sBIpSbSGw7yHqmaBBlv4VQHAB21D9IZr9O/X5/7GI=
+github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225061117-f6dae2e32fb3/go.mod h1:Mv25OmBaioBwKwaUFVaS03kF4cQxfopg+zw2/0kT/60=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/redis/go-redis/v9 v9.18.0 h1:pMkxYPkEbMPwRdenAzUNyFNrDgHx9U+DrBabWNfSRQs=

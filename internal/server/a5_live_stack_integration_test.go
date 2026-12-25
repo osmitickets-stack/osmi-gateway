@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -182,11 +183,18 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"NO_PROXY=127.0.0.1,localhost",
 	}
 	var backendLog bytes.Buffer
+	var shownCredential string
 	cmd.Stdout, cmd.Stderr = &backendLog, &backendLog
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); _ = cmd.Wait() })
+	t.Cleanup(func() {
+		cancel()
+		_ = cmd.Wait()
+		if shownCredential != "" && bytes.Contains(backendLog.Bytes(), []byte(shownCredential)) {
+			t.Error("Server logged a private ticket credential")
+		}
+	})
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 200*time.Millisecond)
@@ -242,6 +250,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
+		if method == http.MethodGet && (req.URL.Path == "/v1/tickets" || strings.HasPrefix(req.URL.Path, "/v1/tickets/")) &&
+			resp.Header.Get("Cache-Control") != "private, no-store" {
+			t.Fatal("ticket read did not enforce private no-store")
+		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 		if err != nil {
 			t.Fatal(err)
@@ -388,7 +400,7 @@ COMMIT;`, unique, providerCode))
 	if code, data := request(http.MethodGet, "/v1/organizers/me", buyers[3].token, ""); code != 200 || len(data["organizers"].([]any)) != 1 || data["organizers"].([]any)[0].(map[string]any)["publicUuid"] != organizerPublicID {
 		t.Fatalf("approved owner cannot read own organizer profile: status=%d", code)
 	}
-	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility) VALUES (%s,'a5-%s','A5 Synthetic',NOW()-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public') RETURNING id", organizerID, unique))
+	eventID := query(fmt.Sprintf("INSERT INTO ticketing.events(organizer_id,slug,name,starts_at,ends_at,status,visibility,venue_name,timezone) VALUES (%s,'a5-%s','A5 Synthetic',date_trunc('second',NOW())-INTERVAL '30 minutes',NOW()+INTERVAL '2 hours','published','public','A5 Synthetic Venue','America/Mexico_City') RETURNING id", organizerID, unique))
 	eventPublicID := query(fmt.Sprintf("SELECT public_uuid FROM ticketing.events WHERE id=%s", eventID))
 	query(fmt.Sprintf("INSERT INTO ticketing.event_staff(event_id,user_id,role,is_active) VALUES (%s,%s,'checkin_staff',true) RETURNING id", eventID, staffInternalID))
 	otherOrganizerID := query(fmt.Sprintf("INSERT INTO ticketing.organizers(name,slug,contact_email) VALUES ('A5 Other','a5-b-%s','a5-b@example.invalid') RETURNING id", unique))
@@ -399,11 +411,39 @@ COMMIT;`, unique, providerCode))
 	typeID := query(fmt.Sprintf("INSERT INTO ticketing.ticket_types(event_id,name,base_price,currency,total_quantity,reserved_quantity,sold_quantity) VALUES (%s,'A5-%s',10,'MXN',2,0,1) RETURNING id", eventID, unique))
 	ownerCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[0].email))
 	ownerCustomerPublicID := query(fmt.Sprintf("SELECT public_uuid FROM crm.customers WHERE id=%s", ownerCustomer))
+	paidTicketOrderID := query(fmt.Sprintf("INSERT INTO billing.orders(customer_id,customer_email,subtotal,total_amount,currency,status,payment_status,paid_at) VALUES (%s,'%s',10,10,'MXN','completed','paid',NOW()) RETURNING id", ownerCustomer, buyers[0].email))
 	ticketID := uuid.NewString()
 	oldQR := a5SyntheticCredential(ticketID, false)
-	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", ticketID, typeID, eventID, ownerCustomer, unique, oldQR))
-	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[0].token, ""); code != 200 || detail["qrCredential"] != oldQR {
-		t.Fatalf("owner could not read current QR: status=%d", code)
+	shownCredential = oldQR
+	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,order_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,%s,'A5-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", ticketID, typeID, eventID, ownerCustomer, paidTicketOrderID, unique, oldQR))
+	// Multiple categories on a single event must not duplicate a ticket row.
+	query(fmt.Sprintf("INSERT INTO ticketing.categories(event_id,name,slug) VALUES ('%[1]s','A5 history one','a5-history-one-%[2]s'),('%[1]s','A5 history two','a5-history-two-%[2]s') RETURNING id", eventPublicID, unique))
+	snapshot := func() string {
+		return query(fmt.Sprintf("SELECT (SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'),(SELECT row_to_json(tt)::text FROM ticketing.ticket_types tt WHERE id=%s),(SELECT row_to_json(o)::text FROM billing.orders o WHERE id=%s)", ticketID, typeID, paidTicketOrderID))
+	}
+	originalSnapshot := snapshot()
+	for i := 0; i < 2; i++ {
+		code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[0].token, "")
+		imageData, _ := detail["qrPngBase64"].(string)
+		imageConfig, imageErr := png.DecodeConfig(base64.NewDecoder(base64.StdEncoding, strings.NewReader(imageData)))
+		eventDate, _ := detail["eventDate"].(string)
+		eventStart, dateErr := time.Parse(time.RFC3339Nano, eventDate)
+		expectedStart := query(fmt.Sprintf("SELECT extract(epoch FROM starts_at)::bigint FROM ticketing.events WHERE id=%s", eventID))
+		if code != 200 || detail["qrCredential"] != oldQR || imageErr != nil || imageConfig.Width != 256 || imageConfig.Height != 256 ||
+			dateErr != nil || strconv.FormatInt(eventStart.Unix(), 10) != expectedStart ||
+			detail["ticketTypeName"] != "A5-"+unique || detail["eventName"] != "A5 Synthetic" ||
+			detail["location"] != "A5 Synthetic Venue" || detail["eventTimezone"] != "America/Mexico_City" ||
+			detail["customerName"] != "Synthetic Buyer" || detail["customerEmail"] != nil && detail["customerEmail"] != "" {
+			t.Fatalf("owner ticket detail fields or private image were invalid: status=%d", code)
+		}
+	}
+	if snapshot() != originalSnapshot {
+		t.Fatal("opening a paid ticket changed admission, order or inventory")
+	}
+	if code, event := request(http.MethodGet, "/v1/events/"+eventPublicID, "", ""); code != 200 {
+		t.Fatalf("public event response unavailable: %d", code)
+	} else if body, _ := json.Marshal(event); bytes.Contains(body, []byte(oldQR)) || event["qrCredential"] != nil || event["qrPngBase64"] != nil {
+		t.Fatal("public event contained a private ticket credential")
 	}
 	if code, detail := request(http.MethodGet, "/v1/tickets/"+ticketID, buyers[1].token, ""); code != 404 || detail["qrCredential"] != nil {
 		t.Fatalf("other buyer accessed ticket/QR: status=%d", code)
@@ -1099,7 +1139,7 @@ COMMIT;`, unique, providerCode))
 	priorQR := a5SyntheticCredential(transferTicketID, false)
 	currentQR := a5SyntheticCredential(transferTicketID, true)
 	recipientCustomer := query(fmt.Sprintf("SELECT c.id FROM crm.customers c JOIN auth.users u ON u.id=c.user_id WHERE u.email='%s'", buyers[1].email))
-	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,'A5-transfer-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", transferTicketID, transferTypeID, eventID, ownerCustomer, unique, priorQR))
+	query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,order_id,code,secret_hash,qr_code_data,status,final_price,currency,sold_at,created_at,updated_at) VALUES ('%s',%s,%s,%s,%s,'A5-transfer-%s','synthetic-hash','%s','sold',10,'MXN',NOW(),NOW(),NOW())", transferTicketID, transferTypeID, eventID, ownerCustomer, paidTicketOrderID, unique, priorQR))
 	query(fmt.Sprintf("UPDATE ticketing.tickets SET customer_id=%s,qr_code_data='%s',transferred_from=%s,transferred_at=NOW() WHERE public_uuid='%s' RETURNING id", recipientCustomer, currentQR, ownerCustomer, transferTicketID))
 	transferSnapshot := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID))
 	// The organizer panel consumes the actual protobuf JSON contract. A checked-in
@@ -1141,7 +1181,7 @@ COMMIT;`, unique, providerCode))
 	if code, _ := request(http.MethodGet, "/v1/tickets/"+transferTicketID, buyers[0].token, ""); code != 404 {
 		t.Fatalf("former owner retained transferred ticket: %d", code)
 	}
-	if code, detail := request(http.MethodGet, "/v1/tickets/"+transferTicketID, buyers[1].token, ""); code != 200 || detail["qrCredential"] != currentQR {
+	if code, detail := request(http.MethodGet, "/v1/tickets/"+transferTicketID, buyers[1].token, ""); code != 200 || detail["qrCredential"] != currentQR || detail["qrPngBase64"] == nil || detail["qrPngBase64"] == "" {
 		t.Fatalf("recipient could not read current QR: %d", code)
 	}
 	if got := query(fmt.Sprintf("SELECT row_to_json(t)::text FROM ticketing.tickets t WHERE public_uuid='%s'", transferTicketID)); got != transferSnapshot {
@@ -1170,7 +1210,7 @@ COMMIT;`, unique, providerCode))
 			}
 			for _, raw := range tickets {
 				ticket, _ := raw.(map[string]any)
-				if ticket["ticketId"] != tc.ticket || (ticket["qrCredential"] != nil && ticket["qrCredential"] != "") {
+				if ticket["ticketId"] != tc.ticket || (ticket["qrCredential"] != nil && ticket["qrCredential"] != "") || (ticket["qrPngBase64"] != nil && ticket["qrPngBase64"] != "") {
 					t.Fatal("owned list returned another ticket or a private QR")
 				}
 			}
@@ -1882,6 +1922,62 @@ COMMIT;`, unique, providerCode))
 	if got := query(fmt.Sprintf("SELECT row_to_json(c)::text FROM crm.customers c WHERE public_uuid='%s'", ownerCustomerPublicID)); got != lateCustomer {
 		t.Fatal("forged claims changed customer row")
 	}
+
+	t.Run("buyer paid history and private detail", func(t *testing.T) {
+		makeOrder := func(paymentState string) string {
+			return query(fmt.Sprintf("INSERT INTO billing.orders(customer_id,customer_email,subtotal,total_amount,currency,status,payment_status) VALUES (%s,'%s',10,10,'MXN','completed','%s') RETURNING id", ownerCustomer, buyers[0].email, paymentState))
+		}
+		makeTicket := func(orderID, state string) string {
+			id := uuid.NewString()
+			credential := a5SyntheticCredential(id, false)
+			query(fmt.Sprintf("INSERT INTO ticketing.tickets(public_uuid,ticket_type_id,event_id,customer_id,order_id,code,secret_hash,qr_code_data,status,final_price,currency,created_at) VALUES ('%s',%s,%s,%s,%s,'A53-%s','synthetic-hash','%s','%s',10,'MXN','2026-01-01 00:00:00+00') RETURNING id", id, typeID, eventID, ownerCustomer, orderID, id, credential, state))
+			return id
+		}
+		extraPaidOrder := makeOrder("paid")
+		cancelled := makeTicket(extraPaidOrder, "cancelled")
+		refunded := makeTicket(makeOrder("refunded"), "refunded")
+		held := makeTicket(extraPaidOrder, "sold")
+		unpaid := makeTicket(makeOrder("pending"), "sold")
+
+		testPayment := query(fmt.Sprintf("INSERT INTO billing.payments(order_id,provider_id,amount,currency,status,payment_method) VALUES (%s,%s,10,'MXN','completed','card') RETURNING id", extraPaidOrder, providerID))
+		refundRequest := query(fmt.Sprintf("INSERT INTO billing.refund_requests(order_id,payment_id,reason_code,status,requested_minor,policy_version) VALUES (%s,%s,'voluntary','processing',1000,'a53-local') RETURNING id", extraPaidOrder, testPayment))
+		t.Cleanup(func() {
+			query(fmt.Sprintf("DELETE FROM billing.refund_ticket_holds WHERE request_id=%s; DELETE FROM billing.refund_requests WHERE id=%s", refundRequest, refundRequest))
+		})
+		query(fmt.Sprintf("INSERT INTO billing.refund_ticket_holds(ticket_id,request_id) SELECT id,%s FROM ticketing.tickets WHERE public_uuid='%s' RETURNING ticket_id", refundRequest, held))
+
+		wantStates := map[string]string{ticketID: "checked_in", held: "sold", refunded: "refunded", cancelled: "cancelled"}
+		seen := make(map[string]bool)
+		for page := 1; page <= 2; page++ {
+			code, pageBody := request(http.MethodGet, fmt.Sprintf("/v1/tickets?page=%d&page_size=2", page), buyers[0].token, "")
+			rows, _ := pageBody["tickets"].([]any)
+			if code != 200 || len(rows) != 2 || pageBody["totalCount"] != float64(4) || pageBody["totalPages"] != float64(2) {
+				t.Fatalf("paid history pagination: status=%d rows=%d", code, len(rows))
+			}
+			for _, value := range rows {
+				row := value.(map[string]any)
+				id, _ := row["ticketId"].(string)
+				if seen[id] || wantStates[id] == "" || row["status"] != wantStates[id] ||
+					row["qrCredential"] != nil && row["qrCredential"] != "" || row["qrPngBase64"] != nil && row["qrPngBase64"] != "" {
+					t.Fatal("history page leaked a QR or returned a duplicated/ineligible ticket")
+				}
+				seen[id] = true
+			}
+		}
+		for id, state := range wantStates {
+			code, detail := request(http.MethodGet, "/v1/tickets/"+id, buyers[0].token, "")
+			if code != 200 || detail["status"] != state || detail["qrCredential"] != nil && detail["qrCredential"] != "" ||
+				detail["qrPngBase64"] != nil && detail["qrPngBase64"] != "" || (id == held && detail["accessOnHold"] != true) {
+				t.Fatalf("unusable ticket advertised an entry code or wrong state: status=%d", code)
+			}
+		}
+		if code, _ := request(http.MethodGet, "/v1/tickets/"+unpaid, buyers[0].token, ""); code != 404 {
+			t.Fatalf("unpaid ticket visible to buyer: %d", code)
+		}
+		if code, body := request(http.MethodGet, "/v1/tickets?status=refunded", buyers[0].token, ""); code != 200 || body["totalCount"] != float64(1) {
+			t.Fatalf("refunded history filter: %d", code)
+		}
+	})
 	query(fmt.Sprintf("UPDATE auth.users SET is_active=false WHERE email='%s'", buyers[0].email))
 	if code, _ := request(http.MethodGet, "/v1/users/"+buyers[0].id, buyers[0].token, ""); code == 200 {
 		t.Fatal("inactive buyer retained profile access")
