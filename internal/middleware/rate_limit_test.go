@@ -64,3 +64,20 @@ func TestRegistrationHasNarrowClientBudget(t *testing.T) {
 		t.Fatal("registration throttling blocked catalog")
 	}
 }
+
+func TestGuestRecoverySharesNarrowBudgetAcrossStartAndVerify(t *testing.T) {
+	handler := RateLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	for index, path := range []string{"start", "verify", "start", "verify", "start", "verify", "tickets"} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/guest-recovery/"+path, nil)
+		request.RemoteAddr = "192.0.2.54:4000"
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		want := http.StatusNoContent
+		if index == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if response.Code != want {
+			t.Fatalf("guest recovery %s request %d returned %d, want %d", path, index, response.Code, want)
+		}
+	}
+}

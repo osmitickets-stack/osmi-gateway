@@ -38,13 +38,18 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	serverBinary := os.Getenv("OSMI_A5_SERVER_BINARY")
 	workerBinary := os.Getenv("OSMI_A5_WORKER_TEST_BINARY")
 	databaseURL := os.Getenv("OSMI_TEST_DATABASE_URL")
+	guestRecovery := os.Getenv("OSMI_A54_TEST") == "1"
 	if serverBinary == "" || databaseURL == "" {
 		t.Skip("set OSMI_A5_SERVER_BINARY and OSMI_TEST_DATABASE_URL for the isolated live-stack test")
 	}
 	if workerBinary == "" {
 		t.Fatal("set OSMI_A5_WORKER_TEST_BINARY to the isolated email-worker test binary")
 	}
-	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/osmidb_test?") {
+	testDB, guard := "osmidb_test", "osmi-checkin-isolated-v1|29|f"
+	if guestRecovery {
+		testDB, guard = "osmidb_a54", "osmi-a54-isolated-v1|30|f"
+	}
+	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/"+testDB+"?") {
 		t.Fatal("refusing to run outside the isolated A5 PostgreSQL cluster")
 	}
 	redisURL := os.Getenv("OSMI_A5_REDIS_URL")
@@ -65,7 +70,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != "osmidb_test|osmi|osmi-checkin-isolated-v1|29|f" {
+	if got := query("SELECT current_database(), current_user, (SELECT marker FROM public.osmi_checkin_test_guard LIMIT 1), (SELECT version FROM public.schema_migrations LIMIT 1), (SELECT dirty FROM public.schema_migrations LIMIT 1)"); got != testDB+"|osmi|"+guard {
 		t.Fatalf("isolated database guard mismatch: %q", got)
 	}
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
@@ -177,6 +182,7 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_TICKET_REFUNDS_ENABLED=true",
+		"OSMI_GUEST_PURCHASE_RECOVERY_ENABLED=" + strconv.FormatBool(guestRecovery && os.Getenv("OSMI_A54_SERVER_DISABLED") != "1"),
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
 		"HTTP_PROXY=http://127.0.0.1:1",
 		"HTTPS_PROXY=http://127.0.0.1:1",
@@ -227,6 +233,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	httpServer := httptest.NewServer(gw.httpServer.Handler)
 	t.Cleanup(httpServer.Close)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
+	if guestRecovery {
+		runA54Live(t, query, httpServer.URL, workerBinary, databaseURL)
+		return
+	}
 	request := func(method, path, token, body string) (int, map[string]any) {
 		t.Helper()
 		// Keep the real 10 rps / 20 burst limiter enabled. The large role matrix
