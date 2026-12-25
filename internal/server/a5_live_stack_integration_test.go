@@ -39,6 +39,10 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	workerBinary := os.Getenv("OSMI_A5_WORKER_TEST_BINARY")
 	databaseURL := os.Getenv("OSMI_TEST_DATABASE_URL")
 	guestRecovery := os.Getenv("OSMI_A54_TEST") == "1"
+	buyerSupport := os.Getenv("OSMI_A55_TEST") == "1"
+	if buyerSupport && guestRecovery {
+		t.Fatal("select one isolated suite")
+	}
 	if serverBinary == "" || databaseURL == "" {
 		t.Skip("set OSMI_A5_SERVER_BINARY and OSMI_TEST_DATABASE_URL for the isolated live-stack test")
 	}
@@ -48,6 +52,9 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	testDB, guard := "osmidb_test", "osmi-checkin-isolated-v1|29|f"
 	if guestRecovery {
 		testDB, guard = "osmidb_a54", "osmi-a54-isolated-v1|30|f"
+	}
+	if buyerSupport {
+		testDB, guard = "osmidb_a55", "osmi-a55-isolated-v1|31|f"
 	}
 	if !strings.HasPrefix(databaseURL, "postgres://osmi@127.0.0.1:55440/"+testDB+"?") {
 		t.Fatal("refusing to run outside the isolated A5 PostgreSQL cluster")
@@ -76,6 +83,8 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	if os.Getenv("OSMI_A5_FAKE_STRIPE_BINARY") != "1" {
 		t.Fatal("this test requires a Server binary compiled with -tags=a5_isolated_stripe")
 	}
+	supportOrderID := uuid.NewString()
+	var supportPaymentInvalid atomic.Bool
 	var fakeIntentCreates atomic.Int32
 	var fakeRefundCreates atomic.Int32
 	var fakeRefundStatus atomic.Value
@@ -84,6 +93,16 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	fakeRefundFolio.Store("")
 	fakeStripe := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if buyerSupport && r.Method == http.MethodGet && r.URL.Path == "/v1/payment_intents/pi_a55_isolated" {
+			var amount int64 = 2000
+			if supportPaymentInvalid.Load() {
+				amount = 1999
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "pi_a55_isolated", "currency": "mxn",
+				"amount_received": amount, "status": "succeeded", "metadata": map[string]string{"order_id": supportOrderID},
+				"latest_charge": map[string]any{"id": "ch_a55_isolated", "paid": true, "amount_refunded": 0}})
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/payment_intents" {
 			if !strings.HasPrefix(r.Header.Get("Idempotency-Key"), "osmi-pi-") {
 				http.Error(w, "missing idempotency key", http.StatusBadRequest)
@@ -182,7 +201,9 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		"STRIPE_SECRET_KEY=sk_test_a5_isolated_never_used",
 		"STRIPE_WEBHOOK_SECRET=whsec_a5_isolated_never_used",
 		"OSMI_TICKET_REFUNDS_ENABLED=true",
-		"OSMI_GUEST_PURCHASE_RECOVERY_ENABLED=" + strconv.FormatBool(guestRecovery && os.Getenv("OSMI_A54_SERVER_DISABLED") != "1"),
+		"OSMI_GUEST_PURCHASE_RECOVERY_ENABLED=" + strconv.FormatBool((buyerSupport || guestRecovery) && os.Getenv("OSMI_A54_SERVER_DISABLED") != "1"),
+		"OSMI_BUYER_SUPPORT_ENABLED=" + strconv.FormatBool(buyerSupport && os.Getenv("OSMI_A55_SERVER_DISABLED") != "1"),
+		"OSMI_SUPPORT_MEETING_ORIGIN=https://meeting.example.invalid",
 		"OSMI_A5_FAKE_STRIPE_URL=" + fakeStripe.URL,
 		"HTTP_PROXY=http://127.0.0.1:1",
 		"HTTPS_PROXY=http://127.0.0.1:1",
@@ -216,6 +237,16 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 		conn.Close()
 	}
 
+	if buyerSupport && os.Getenv("OSMI_A55_FRONT_ROOT") != "" {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal("allocate synthetic Front port")
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		_ = listener.Close()
+		t.Setenv("CORS_ORIGINS", fmt.Sprintf("http://127.0.0.1:%d", port))
+		t.Setenv("OSMI_A55_BROWSER_PORT", fmt.Sprint(port))
+	}
 	cfg := &config.Config{
 		GRPCServerAddr: fmt.Sprintf("127.0.0.1:%d", port),
 		JWTSecret:      secret,
@@ -233,6 +264,13 @@ func TestA5RegistrationAuthorizationLiveStackIntegration(t *testing.T) {
 	httpServer := httptest.NewServer(gw.httpServer.Handler)
 	t.Cleanup(httpServer.Close)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
+	if buyerSupport {
+		runA55Live(t, query, httpServer.URL, workerBinary, databaseURL, secret, supportOrderID, &supportPaymentInvalid)
+		if fakeIntentCreates.Load() != 0 || fakeRefundCreates.Load() != 0 {
+			t.Fatal("support issued a financial write")
+		}
+		return
+	}
 	if guestRecovery {
 		runA54Live(t, query, httpServer.URL, workerBinary, databaseURL)
 		return

@@ -38,6 +38,8 @@ var registrationLimiter = &rateLimiter{
 	burst:    3,
 }
 
+var buyerSupportLimiter = &rateLimiter{limiters: make(map[string]*clientLimiter), rate: 0.2, burst: 6}
+
 var guestRecoveryLimiter = &rateLimiter{limiters: make(map[string]*clientLimiter), rate: 1, burst: 5}
 
 func (rl *rateLimiter) getLimiter(ip string) *rate.Limiter {
@@ -150,6 +152,21 @@ func RateLimitWithTrustedProxies(next http.Handler, prefixes []netip.Prefix) htt
 			w.WriteHeader(http.StatusTooManyRequests)
 			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
 			return
+		}
+		if strings.HasPrefix(r.URL.Path,"/v1/buyer-support/") {
+			switch r.URL.Path {
+			case "/v1/buyer-support/start","/v1/buyer-support/contact","/v1/buyer-support/verify":
+				if !buyerSupportLimiter.getLimiter(ip).Allow() {
+					w.WriteHeader(http.StatusTooManyRequests)
+					_,_ = w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+					return
+				}
+			}
+			if r.ContentLength>8192 {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			r.Body=http.MaxBytesReader(w,r.Body,8192)
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/guest-recovery/") {
 			if (r.URL.Path == "/v1/guest-recovery/start" || r.URL.Path == "/v1/guest-recovery/verify") &&

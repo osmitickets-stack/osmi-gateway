@@ -32,6 +32,8 @@ github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225061117-f6dae2e32fb3 
 github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225061117-f6dae2e32fb3/go.mod h1:Mv25OmBaioBwKwaUFVaS03kF4cQxfopg+zw2/0kT/60=
 github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225064351-144a3019769c h1:PRqcaMINCcG2NhOo3TsQdSH4sUXO02WgJrilVqIyIHk=
 github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225064351-144a3019769c/go.mod h1:Mv25OmBaioBwKwaUFVaS03kF4cQxfopg+zw2/0kT/60=
+github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225080014-225ddad2b186 h1:LUtOxwtOXMvqcJB+wUSiw9IQVk65DLSU6d8Lrysr5Bs=
+github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261225080014-225ddad2b186/go.mod h1:Mv25OmBaioBwKwaUFVaS03kF4cQxfopg+zw2/0kT/60=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
 github.com/redis/go-redis/v9 v9.18.0 h1:pMkxYPkEbMPwRdenAzUNyFNrDgHx9U+DrBabWNfSRQs=

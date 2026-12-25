@@ -9,6 +9,7 @@ var privateAPIPaths = []string{
 	"/v1/auth", "/v1/tickets", "/v1/customers", "/v1/users",
 	"/v1/orders", "/v1/payments", "/v1/check-in", "/v1/checkout-attempts",
 	"/v1/guest-recovery",
+	"/v1/buyer-support",
 	"/v1/organizers/me",
 	"/v1/refund-requests",
 	"/v1/refund-eligible-tickets",
