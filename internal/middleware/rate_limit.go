@@ -153,20 +153,20 @@ func RateLimitWithTrustedProxies(next http.Handler, prefixes []netip.Prefix) htt
 			w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
 			return
 		}
-		if strings.HasPrefix(r.URL.Path,"/v1/buyer-support/") {
+		if strings.HasPrefix(r.URL.Path, "/v1/buyer-support/") {
 			switch r.URL.Path {
-			case "/v1/buyer-support/start","/v1/buyer-support/contact","/v1/buyer-support/verify":
+			case "/v1/buyer-support/start", "/v1/buyer-support/contact", "/v1/buyer-support/verify":
 				if !buyerSupportLimiter.getLimiter(ip).Allow() {
 					w.WriteHeader(http.StatusTooManyRequests)
-					_,_ = w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
+					_, _ = w.Write([]byte(`{"error":"rate_limit_exceeded"}`))
 					return
 				}
 			}
-			if r.ContentLength>8192 {
+			if r.ContentLength > 8192 {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				return
 			}
-			r.Body=http.MaxBytesReader(w,r.Body,8192)
+			r.Body = http.MaxBytesReader(w, r.Body, 8192)
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/guest-recovery/") {
 			if (r.URL.Path == "/v1/guest-recovery/start" || r.URL.Path == "/v1/guest-recovery/verify") &&
