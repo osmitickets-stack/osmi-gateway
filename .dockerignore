@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+coverage.out
+*.exe
+go.work
+go.work.sum

@@ -1,7 +1,7 @@
 # ==========================
 # Builder
 # ==========================
-FROM golang:1.25-alpine AS builder
+FROM docker.io/library/golang:1.27.5-alpine3.25@sha256:bb0124fdd77229d64a02467c0767f5b4f5909e3a16698c50044e5c9c972eddc5 AS builder
 
 WORKDIR /app
 
@@ -25,7 +25,7 @@ RUN CGO_ENABLED=0 \
 # ==========================
 # Runtime
 # ==========================
-FROM alpine:3.20
+FROM docker.io/library/alpine:3.25.1@sha256:4982316723c1242097cdb63f1362899011d8f95168da8a619a774453b7d9e1c1
 
 RUN apk add --no-cache \
     ca-certificates \

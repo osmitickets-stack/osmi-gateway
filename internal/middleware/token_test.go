@@ -76,7 +76,7 @@ func TestAuthenticatedTokenBoundary(t *testing.T) {
 }
 
 func TestAuthRejectsDuplicateAuthorizationAndPathPrefix(t *testing.T) {
-	handler := AuthExcludingPaths(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }), []string{"/v1/auth/login"}, "secret", nil)
+	handler := AuthWithPublicRoutes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }), []PublicRoute{{Method: http.MethodPost, Path: "/v1/auth/login", DedicatedAuth: true}}, "secret", nil)
 	for _, path := range []string{"/v1/auth/loginevil", "/v1/tickets/validate", "/v1/tickets/check-in"} {
 		req := httptest.NewRequest("POST", path, strings.NewReader("{}"))
 		out := httptest.NewRecorder()
@@ -101,9 +101,9 @@ func TestAuthRejectsDuplicateAuthorizationAndPathPrefix(t *testing.T) {
 }
 
 func TestPublicUserRegistrationDoesNotExposeOtherUserRoutes(t *testing.T) {
-	handler := AuthExcludingPaths(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := AuthWithPublicRoutes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), []string{"/v1/users"}, "test-only-secret", nil)
+	}), []PublicRoute{{Method: http.MethodPost, Path: "/v1/users"}}, "test-only-secret", nil)
 	for _, tc := range []struct {
 		method, path string
 		want         int
@@ -178,7 +178,7 @@ func TestOptionalAuthenticationOnPublicResources(t *testing.T) {
 		code              int
 	}{{"public guest", "/v1/events", "", false, 204}, {"public authenticated", "/v1/events", token, true, 204}, {"profile under public users prefix", "/v1/users/me", token, true, 204}, {"bad resource token", "/v1/events", "invalid", false, 401}, {"login ignores stale access header", "/v1/auth/login", "invalid", false, 204}, {"refresh uses its own body credential", "/v1/auth/refresh", "invalid", false, 204}} {
 		t.Run(tc.name, func(t *testing.T) {
-			handler := AuthExcludingPaths(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := AuthWithPublicRoutes(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				id, ok := GetUserIDFromContext(r.Context())
 				if tc.wantUser {
 					if !ok || id != user {
@@ -188,8 +188,17 @@ func TestOptionalAuthenticationOnPublicResources(t *testing.T) {
 					t.Fatal("unexpected identity")
 				}
 				w.WriteHeader(204)
-			}), []string{"/v1/events", "/v1/users", "/v1/auth/login", "/v1/auth/refresh"}, secret, nil)
-			req := httptest.NewRequest("GET", tc.path, nil)
+			}), []PublicRoute{
+				{Method: http.MethodGet, Path: "/v1/events"},
+				{Method: http.MethodPost, Path: "/v1/users"},
+				{Method: http.MethodPost, Path: "/v1/auth/login", DedicatedAuth: true},
+				{Method: http.MethodPost, Path: "/v1/auth/refresh", DedicatedAuth: true},
+			}, secret, nil)
+			method := http.MethodGet
+			if strings.HasPrefix(tc.path, "/v1/auth/") {
+				method = http.MethodPost
+			}
+			req := httptest.NewRequest(method, tc.path, nil)
 			if tc.token != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.token)
 			}
