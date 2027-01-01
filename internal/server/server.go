@@ -18,6 +18,7 @@ import (
 	"github.com/osmitickets-stack/osmi-gateway/internal/middleware"
 
 	pb "github.com/osmitickets-stack/osmi-protobuf/gen/pb"
+	"google.golang.org/grpc/metadata"
 )
 
 type Server struct {
@@ -88,6 +89,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	log.Println("✅ Redis connected for token blacklist")
 
 	mux := runtime.NewServeMux(
+		runtime.WithMetadata(checkoutAdmissionMetadata),
 		runtime.WithIncomingHeaderMatcher(
 			trustedIncomingHeaderMatcher,
 		),
@@ -169,9 +171,22 @@ func trustedIncomingHeaderMatcher(key string) (string, bool) {
 
 	// user-id pertenece exclusivamente a la capa de autenticación.
 	normalized := strings.ReplaceAll(strings.ToLower(mapped), "_", "-")
-	if normalized == "user-id" || normalized == "x-user-id" || normalized == "role" || normalized == "roles" || normalized == "is-superuser" || normalized == "is-staff" {
+	if normalized == "osmi-checkout-admission" || normalized == "x-osmi-checkout-admission" ||
+		normalized == "user-id" || normalized == "x-user-id" || normalized == "role" || normalized == "roles" || normalized == "is-superuser" || normalized == "is-staff" {
 		return "", false
 	}
 
 	return mapped, true
+}
+
+// Only the explicit HTTP admission header reaches the order and intent RPCs.
+func checkoutAdmissionMetadata(_ context.Context, r *http.Request) metadata.MD {
+	if r.Method != http.MethodPost || (r.URL.Path != "/v1/orders" && r.URL.Path != "/v1/payments/intent") {
+		return nil
+	}
+	values := r.Header.Values("X-OSMI-Checkout-Admission")
+	if len(values) != 1 || len(values[0]) != 43 {
+		return nil
+	}
+	return metadata.Pairs("osmi-checkout-admission", values[0])
 }
