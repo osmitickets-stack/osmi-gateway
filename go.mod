@@ -7,7 +7,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.28.0
 	github.com/joho/godotenv v1.5.1
-	github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20261231052103-226b5787b95d
+	github.com/osmitickets-stack/osmi-protobuf v1.0.9-0.20270102044842-6e46743f08e0
 	github.com/redis/go-redis/v9 v9.18.0
 	golang.org/x/time v0.15.0
 	google.golang.org/grpc v1.79.1
